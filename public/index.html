@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>MiniCompiler – Optimization Visualizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet">
+  <link rel="stylesheet" href="style.css" />
+</head>
+
+<body>
+  <!-- HEADER -->
+  <header class="header">
+    <div class="header-inner">
+      <a class="logo" href="/">
+        <div class="logo-mark">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="16 18 22 12 16 6" />
+            <polyline points="8 6 2 12 8 18" />
+          </svg>
+        </div>
+        <span class="logo-text">MARSCompiler</span>
+      </a>
+
+      <nav class="nav-row">
+        <a href="/" class="nav-link active">Single Technique</a>
+        <a href="/chain.html" class="nav-link">Full Chain (16)</a>
+      </nav>
+
+      <div class="lang-toggle">
+        <button class="lang-btn active" id="langC" onclick="setLang('c')">C / C++ <span
+            class="lang-sub">GCC</span></button>
+        <button class="lang-btn" id="langJava" onclick="setLang('java')">Java <span class="lang-sub">JVM</span></button>
+      </div>
+
+      <div class="header-spacer"></div>
+      <button class="about-btn" onclick="document.getElementById('aboutModal').style.display='flex'">About</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- PAGE HEADER -->
+    <div class="page-header">
+      <h1>Optimization Techniques Visualizer</h1>
+      <p>Select a technique, write code, and run the full compilation pipeline: Source → Tokens → TAC → Optimization →
+        Assembly.</p>
+    </div>
+
+    <!-- TECHNIQUES -->
+    <div class="section">
+      <div class="cat-label">Scalar Optimizations</div>
+      <div class="techniques-grid" id="scalarGrid"></div>
+
+      <div class="cat-label" style="margin-top:18px">Procedural Optimizations</div>
+      <div class="techniques-grid" id="procGrid"></div>
+
+      <div class="cat-label" style="margin-top:18px">Loop Optimizations</div>
+      <div class="techniques-grid" id="loopGrid"></div>
+    </div>
+
+    <!-- TECHNIQUE BANNER -->
+    <div class="technique-banner" id="techBanner" style="display:none">
+      <div class="banner-left">
+        <div class="banner-num" id="bNum"></div>
+        <div>
+          <div class="banner-title" id="bTitle"></div>
+          <div class="banner-desc" id="bDesc"></div>
+        </div>
+      </div>
+      <div class="banner-tags" id="bTags"></div>
+    </div>
+
+    <!-- EDITOR ROW -->
+    <div class="editor-row">
+      <section class="editor-pane">
+        <div class="pane-header">
+          <div class="pane-title"><span id="editorLangLabel">C Source Code</span></div>
+          <div class="editor-controls">
+            <button class="btn-sm" id="loadExBtn">Load Example</button>
+            <button class="btn-sm" id="clearBtn">Clear</button>
+          </div>
+        </div>
+        <div class="editor-wrapper">
+          <div class="line-numbers" id="lineNumbers"></div>
+          <textarea id="codeEditor" spellcheck="false"
+            placeholder="// Write C or Java code here&#10;// Or click Load Example above"></textarea>
+        </div>
+        <div class="editor-footer">
+          <span class="editor-info" id="editorInfo">0 lines · 0 chars</span>
+          <button class="run-btn" id="runBtn">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+            Run Compiler
+          </button>
+        </div>
+      </section>
+
+      <div class="info-panel">
+        <div class="info-title">Pipeline Steps</div>
+        <div class="step-list">
+          <div class="step-item"><span class="step-num">1</span> Source Code</div>
+          <div class="step-arrow">↓</div>
+          <div class="step-item"><span class="step-num">2</span> Lexer Tokens</div>
+          <div class="step-arrow">↓</div>
+          <div class="step-item"><span class="step-num">3</span> Three Address Code</div>
+          <div class="step-arrow">↓</div>
+          <div class="step-item"><span class="step-num">4</span> Optimization Applied</div>
+          <div class="step-arrow">↓</div>
+          <div class="step-item"><span class="step-num">5</span> Optimized TAC</div>
+          <div class="step-arrow">↓</div>
+          <div class="step-item"><span class="step-num">6</span><span id="step6label">Assembly (O0–Os)</span></div>
+        </div>
+        <div class="info-hint">Press <kbd>Ctrl+Enter</kbd> to compile</div>
+      </div>
+    </div>
+
+    <!-- PIPELINE OUTPUT -->
+    <section id="pipelineSection" style="display:none">
+      <div
+        style="font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:14px;padding-top:4px">
+        Compilation Pipeline</div>
+
+      <div class="pipeline-step" id="ps1">
+        <div class="ps-header">
+          <div class="ps-badge">01</div>
+          <div class="ps-title">Source Code</div>
+          <div class="ps-lang-tag" id="ps1lang"></div>
+        </div>
+        <pre class="ps-code" id="ps1code"></pre>
+      </div>
+
+      <div class="pipe-arrow">↓</div>
+
+      <div class="pipeline-step" id="ps2">
+        <div class="ps-header">
+          <div class="ps-badge">02</div>
+          <div class="ps-title">Lexer Tokens</div>
+          <div class="ps-count" id="ps2count"></div>
+        </div>
+        <div class="token-grid" id="tokenGrid"></div>
+      </div>
+
+      <div class="pipe-arrow">↓</div>
+
+      <div class="pipeline-step" id="ps3">
+        <div class="ps-header">
+          <div class="ps-badge">03</div>
+          <div class="ps-title">Three Address Code</div>
+          <div class="ps-count" id="ps3count"></div>
+        </div>
+        <pre class="ps-code tac-code" id="ps3code"></pre>
+      </div>
+
+      <div class="pipe-arrow">↓</div>
+
+      <div class="pipeline-step" id="ps4">
+        <div class="ps-header">
+          <div class="ps-badge">04</div>
+          <div class="ps-title">Optimization Applied</div>
+          <div class="ps-technique" id="ps4tech"></div>
+        </div>
+        <div class="opt-desc" id="ps4desc"></div>
+        <div class="diff-legend"><span class="diff-dot removed"></span>Before &nbsp;<span
+            class="diff-dot added"></span>After</div>
+        <div class="diff-view" id="ps4diff"></div>
+      </div>
+
+      <div class="pipe-arrow">↓</div>
+
+      <div class="pipeline-step" id="ps5">
+        <div class="ps-header">
+          <div class="ps-badge">05</div>
+          <div class="ps-title">Optimized TAC</div>
+          <div class="ps-count" id="ps5count"></div>
+        </div>
+        <pre class="ps-code tac-code opt-code" id="ps5code"></pre>
+      </div>
+
+      <div class="pipe-arrow">↓</div>
+
+      <div class="pipeline-step" id="ps6">
+        <div class="ps-header">
+          <div class="ps-badge">06</div>
+          <div class="ps-title" id="ps6title">Assembly Output</div>
+        </div>
+        <div id="ps6tabs" class="opt-tabs">
+          <button class="opt-tab active" data-level="O0"><span class="tab-flag">-O0</span><span
+              class="tab-name">None</span></button>
+          <button class="opt-tab" data-level="O1"><span class="tab-flag">-O1</span><span
+              class="tab-name">Basic</span></button>
+          <button class="opt-tab" data-level="O2"><span class="tab-flag">-O2</span><span
+              class="tab-name">Standard</span></button>
+          <button class="opt-tab" data-level="O3"><span class="tab-flag">-O3</span><span
+              class="tab-name">Aggressive</span></button>
+          <button class="opt-tab" data-level="Os"><span class="tab-flag">-Os</span><span
+              class="tab-name">Size</span></button>
+        </div>
+        <div class="asm-meta-bar">
+          <span class="asm-meta-item" id="ps6level">-O0</span>
+          <span class="asm-meta-item" id="ps6lines">–</span>
+          <span class="asm-meta-item reduction" id="ps6reduction" style="display:none"></span>
+          <button class="btn-copy" id="copyAsmBtn">Copy</button>
+        </div>
+        <pre class="ps-code asm-output" id="ps6code"></pre>
+        <pre class="ps-code jvm-code" id="ps6java" style="display:none"></pre>
+      </div>
+    </section>
+
+    <!-- LOADING / ERROR -->
+    <div class="pipeline-loading" id="pipelineLoading" style="display:none">
+      <div class="spinner"></div>
+      <div>Running compilation pipeline…</div>
+    </div>
+    <div class="pipeline-error" id="pipelineError" style="display:none">
+      <div class="err-header">Compilation Error</div>
+      <pre id="errText"></pre>
+    </div>
+
+    <!-- REFERENCE TABLE -->
+    <div style="height:1px;background:var(--border);margin:32px 0"></div>
+    <div class="section-title">Optimization Reference</div>
+    <div class="table-wrapper">
+      <table class="impact-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Technique</th>
+            <th>Category</th>
+            <th>TAC Effect</th>
+            <th>Speed</th>
+            <th>Size</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1</td>
+            <td>Constant Folding</td>
+            <td>Scalar</td>
+            <td>Evaluate const expressions</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td>Constant Propagation</td>
+            <td>Scalar</td>
+            <td>Replace var with value</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td>Algebraic Simplification</td>
+            <td>Scalar</td>
+            <td>Apply identity rules</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>4</td>
+            <td>Strength Reduction</td>
+            <td>Scalar</td>
+            <td>mul/div → shift</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>5</td>
+            <td>Copy Propagation</td>
+            <td>Scalar</td>
+            <td>y=x → replace y with x</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>6</td>
+            <td>Common Subexpr. Elimination</td>
+            <td>Scalar</td>
+            <td>Reuse computed results</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>7</td>
+            <td>Unreachable Code Elimination</td>
+            <td>Scalar</td>
+            <td>Remove post-return code</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>8</td>
+            <td>Dead Code Elimination</td>
+            <td>Scalar</td>
+            <td>Remove unused assignments</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>9</td>
+            <td>Function Inlining</td>
+            <td>Procedural</td>
+            <td>Expand call to body</td>
+            <td class="good">+</td>
+            <td class="neutral">~</td>
+          </tr>
+          <tr>
+            <td>10</td>
+            <td>Function Cloning</td>
+            <td>Procedural</td>
+            <td>Specialize for arguments</td>
+            <td class="good">+</td>
+            <td class="neutral">~</td>
+          </tr>
+          <tr>
+            <td>11</td>
+            <td>Loop Invariant Code Motion</td>
+            <td>Loop</td>
+            <td>Hoist invariant ops</td>
+            <td class="good">+</td>
+            <td class="neutral">~</td>
+          </tr>
+          <tr>
+            <td>12</td>
+            <td>Induction Variable Elimination</td>
+            <td>Loop</td>
+            <td>Remove derived i-vars</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>13</td>
+            <td>Strength Reduction in Loops</td>
+            <td>Loop</td>
+            <td>i*k → additive update</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+          <tr>
+            <td>14</td>
+            <td>Loop Unrolling</td>
+            <td>Loop</td>
+            <td>Duplicate loop body</td>
+            <td class="good">+</td>
+            <td class="neutral">~</td>
+          </tr>
+          <tr>
+            <td>15</td>
+            <td>Loop Peeling</td>
+            <td>Loop</td>
+            <td>First iteration separate</td>
+            <td class="good">+</td>
+            <td class="neutral">~</td>
+          </tr>
+          <tr>
+            <td>16</td>
+            <td>Loop Fusion</td>
+            <td>Loop</td>
+            <td>Merge adjacent loops</td>
+            <td class="good">+</td>
+            <td class="good">-</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <!-- ABOUT MODAL -->
+  <div class="modal-overlay" id="aboutModal" style="display:none"
+    onclick="if(event.target===this)this.style.display='none'">
+    <div class="modal">
+      <button class="modal-close" onclick="document.getElementById('aboutModal').style.display='none'">x</button>
+      <h2>About MiniCompiler</h2>
+      <p>An interactive mini-compiler that walks through a real compilation pipeline for C (GCC 13) and Java (JDK 21 /
+        JVM bytecode).</p>
+      <div class="about-heading">Team</div>
+      <div class="team-list">
+        <div class="team-item">CB.SC.U4CSE23007</div>
+        <div class="team-item">CB.SC.U4CSE23039</div>
+        <div class="team-item">CB.SC.U4CSE23046</div>
+        <div class="team-item">CB.SC.U4CSE23047</div>
+      </div>
+      <div class="about-stack">
+        <span class="stack-tag">Node.js</span><span class="stack-tag">GCC 13</span>
+        <span class="stack-tag">JDK 21</span><span class="stack-tag">TAC Engine</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+
+</html>

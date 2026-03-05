@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <title>MiniCompiler – Full Chain Optimizer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+        rel="stylesheet">
+    <link rel="stylesheet" href="style.css" />
+</head>
+
+<body>
+    <!-- HEADER -->
+    <header class="header">
+        <div class="header-inner">
+            <a class="logo" href="/">
+                <div class="logo-mark">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="16 18 22 12 16 6" />
+                        <polyline points="8 6 2 12 8 18" />
+                    </svg>
+                </div>
+                <span class="logo-text">MiniCompiler</span>
+                <span class="logo-badge">Chain</span>
+            </a>
+
+            <nav class="nav-row">
+                <a href="/" class="nav-link">Single Technique</a>
+                <a href="/chain.html" class="nav-link active">Full Chain (16)</a>
+            </nav>
+
+            <div class="lang-toggle">
+                <button class="chain-lang-btn active" id="cLangC" onclick="chainSetLang('c')">C / GCC</button>
+                <button class="chain-lang-btn" id="cLangJava" onclick="chainSetLang('java')">Java / JVM</button>
+            </div>
+
+            <div class="header-spacer"></div>
+            <button class="about-btn"
+                onclick="document.getElementById('aboutModal2').style.display='flex'">About</button>
+        </div>
+    </header>
+
+    <main class="main">
+        <!-- PAGE HEADER -->
+        <div class="page-header">
+            <h1>Full Optimization Chain</h1>
+            <p>Enter code and run all 16 optimizers sequentially. Each step's output TAC feeds the next. Steps with no
+                applicable pattern are marked accordingly.</p>
+        </div>
+
+        <!-- INPUT AREA -->
+        <div class="chain-input">
+            <!-- Editor -->
+            <div class="chain-editor-pane">
+                <div class="pane-header">
+                    <div class="pane-title"><span id="chainLangLabel">C Source Code</span></div>
+                    <div class="editor-controls">
+                        <button class="btn-sm" id="chainClearBtn">Clear</button>
+                    </div>
+                </div>
+                <div class="editor-wrapper">
+                    <div class="line-numbers" id="chainLineNums"></div>
+                    <textarea id="chainEditor" spellcheck="false" placeholder="int main() {
+    int a = 100;
+    int b = a + 0;
+    int c = b * 1;
+    return c * 4;
+}"></textarea>
+                </div>
+                <div class="editor-footer">
+                    <span class="editor-info" id="chainEditorInfo">0 lines · 0 chars</span>
+                    <span style="font-size:.66rem;color:var(--text-muted)">Ctrl+Enter to run</span>
+                </div>
+            </div>
+
+            <!-- Sidebar -->
+            <div class="chain-sidebar">
+                <!-- Options -->
+                <div class="sidebar-card">
+                    <div class="sidebar-title">Options</div>
+                    <div class="options-list">
+                        <label class="option-item"><input type="checkbox" id="showUnchanged" checked> Show unchanged
+                            steps</label>
+                        <label class="option-item"><input type="checkbox" id="autoExpand"> Auto-expand changed
+                            steps</label>
+                        <label class="option-item"><input type="checkbox" id="showFinalAsm" checked> Show final compiled
+                            output</label>
+                    </div>
+                </div>
+
+                <!-- Run -->
+                <button class="run-chain-btn" id="runChainBtn">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2.5">
+                        <polygon points="5 3 19 12 5 21 5 3" />
+                    </svg>
+                    Run All 16 Passes
+                </button>
+
+                <!-- Quick stats -->
+                <div class="sidebar-card" id="quickStat" style="display:none">
+                    <div class="sidebar-title">Results</div>
+                    <div class="stat-row"><span class="stat-label">Passes applied</span><span class="stat-val"
+                            id="qs-changed"></span></div>
+                    <div class="stat-row"><span class="stat-label">No change</span><span class="stat-val"
+                            id="qs-unchanged"></span></div>
+                    <div class="stat-row"><span class="stat-label">TAC before</span><span class="stat-val"
+                            id="qs-before"></span></div>
+                    <div class="stat-row"><span class="stat-label">TAC after</span><span class="stat-val"
+                            id="qs-after"></span></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- PROGRESS -->
+        <div class="chain-progress" id="chainProgress">
+            <div class="chain-progress-bar">
+                <div class="chain-progress-fill" id="chainProgressFill" style="width:0%"></div>
+            </div>
+            <div class="chain-progress-label" id="chainProgressLabel">Preparing…</div>
+        </div>
+
+        <!-- LOADING / ERROR -->
+        <div class="pipeline-loading" id="chainLoading" style="display:none">
+            <div class="spinner"></div>
+            <div>Running 16 optimization passes…</div>
+        </div>
+        <div class="pipeline-error" id="chainError" style="display:none">
+            <div class="err-header">Error</div>
+            <pre id="chainErrText"></pre>
+        </div>
+
+        <!-- RESULTS -->
+        <div id="chainResults" style="display:none">
+            <!-- Summary -->
+            <div class="chain-summary" id="chainSummary"></div>
+
+            <!-- Divider -->
+            <div style="display:flex;align-items:center;gap:12px;margin:4px 0 14px">
+                <div style="height:1px;flex:1;background:var(--border)"></div>
+                <span style="font-size:.66rem;color:var(--text-muted);white-space:nowrap">16 optimization passes — TAC
+                    flows top to bottom</span>
+                <div style="height:1px;flex:1;background:var(--border)"></div>
+            </div>
+
+            <!-- 16 steps accordion -->
+            <div class="chain-steps" id="chainSteps"></div>
+
+            <!-- Final output -->
+            <div id="chainFinal" style="margin-top:20px">
+                <div style="display:flex;align-items:center;gap:12px;margin:0 0 12px">
+                    <div style="height:1px;flex:1;background:var(--border)"></div>
+                    <span style="font-size:.66rem;color:var(--text-muted);white-space:nowrap">Final output after all
+                        passes</span>
+                    <div style="height:1px;flex:1;background:var(--border)"></div>
+                </div>
+
+                <!-- Final TAC -->
+                <div class="pipeline-step final-tac">
+                    <div class="ps-header">
+                        <div class="ps-badge">TAC</div>
+                        <div class="ps-title">Final Optimized TAC</div>
+                        <div class="ps-count" id="finalTacCount"></div>
+                    </div>
+                    <pre class="ps-code tac-code opt-code" id="finalTacCode"></pre>
+                </div>
+
+                <!-- Final asm / bytecode -->
+                <div class="pipeline-step" id="finalAsmWrap" style="display:none;margin-top:10px">
+                    <div class="ps-header">
+                        <div class="ps-badge">OUT</div>
+                        <div class="ps-title" id="finalAsmTitle">Assembly Output</div>
+                    </div>
+                    <div class="final-tabs" id="finalTabs">
+                        <button class="final-tab active" data-level="O0"><span>-O0</span><span>None</span></button>
+                        <button class="final-tab" data-level="O1"><span>-O1</span><span>Basic</span></button>
+                        <button class="final-tab" data-level="O2"><span>-O2</span><span>Standard</span></button>
+                        <button class="final-tab" data-level="O3"><span>-O3</span><span>Aggressive</span></button>
+                        <button class="final-tab" data-level="Os"><span>-Os</span><span>Size</span></button>
+                    </div>
+                    <pre class="ps-code asm-output" id="finalAsmCode"></pre>
+                    <pre class="ps-code jvm-code" id="finalJvmCode" style="display:none"></pre>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- ABOUT MODAL -->
+    <div class="modal-overlay" id="aboutModal2" style="display:none"
+        onclick="if(event.target===this)this.style.display='none'">
+        <div class="modal">
+            <button class="modal-close" onclick="document.getElementById('aboutModal2').style.display='none'">x</button>
+            <h2>Full Chain Mode</h2>
+            <p>Code is converted to Three Address Code, then passed through all 16 optimization passes sequentially.
+                Each pass's output feeds the next.</p>
+            <div class="about-stack">
+                <span class="stack-tag">Node.js</span><span class="stack-tag">GCC 13</span>
+                <span class="stack-tag">JDK 21</span><span class="stack-tag">16 Passes</span>
+            </div>
+        </div>
+    </div>
+
+    <script src="chain.js"></script>
+</body>
+
+</html>
