@@ -9,7 +9,7 @@ import java.util.*;
  * JimpleHelper – Reads a compiled .class file and outputs Jimple-style
  * Three-Address Code (TAC) using the ASM library.
  *
- * Output format is modelled after Soot's Jimple IR:
+ * Output format follows Soot's Jimple IR:
  *   <type> <var> = <expr>;
  *   goto L<n>;
  *   if <cond> goto L<n>;
@@ -17,7 +17,7 @@ import java.util.*;
  *   etc.
  *
  * Usage:
- *   java -cp asm.jar:. JimpleHelper <classDir> <ClassName> [methodFilter]
+ *   java -cp asm.jar:asm-tree.jar:asm-util.jar:. JimpleHelper <classDir> <ClassName> [methodFilter]
  */
 public class JimpleHelper {
 
@@ -30,7 +30,6 @@ public class JimpleHelper {
         String className   = args[1];
         String methodFilter = args.length >= 3 ? args[2] : null;
 
-        // Find the .class file
         File dir = new File(classDir);
         String fileName = className.replace('.', File.separatorChar) + ".class";
         File classFile = new File(dir, fileName);
@@ -47,7 +46,7 @@ public class JimpleHelper {
         for (MethodNode mn : cn.methods) {
             if (methodFilter != null && !mn.name.equals(methodFilter)) continue;
             if ("<init>".equals(mn.name) || "<clinit>".equals(mn.name)) {
-                if (methodFilter == null) continue; // skip constructors unless explicitly requested
+                if (methodFilter == null) continue;
             }
             printMethod(cn.name.replace('/', '.'), mn);
             System.out.println();
@@ -55,7 +54,6 @@ public class JimpleHelper {
     }
 
     static void printMethod(String cls, MethodNode mn) {
-        // Parse descriptor to get return type and param types
         Type methodType = Type.getMethodType(mn.desc);
         Type[] params   = methodType.getArgumentTypes();
         Type   retType  = methodType.getReturnType();
@@ -77,7 +75,7 @@ public class JimpleHelper {
             return;
         }
 
-        // Build label map: instruction index → label name
+        // Build label map: LabelNode → label name
         Map<AbstractInsnNode, String> labels = new LinkedHashMap<>();
         int labelIdx = 0;
         for (AbstractInsnNode node : mn.instructions) {
@@ -86,7 +84,7 @@ public class JimpleHelper {
             }
         }
 
-        // Collect local variable names
+        // Collect local variable names from debug table
         Map<Integer, String> localNames = new HashMap<>();
         if (mn.localVariables != null) {
             for (LocalVariableNode lv : mn.localVariables) {
@@ -94,9 +92,19 @@ public class JimpleHelper {
             }
         }
 
-        // Track a simple stack model to build 3-address assignments
+        // Local variable type table (for proper type names on ASTORE etc.)
+        Map<Integer, String> localTypes = new HashMap<>();
+        if (mn.localVariables != null) {
+            for (LocalVariableNode lv : mn.localVariables) {
+                localTypes.put(lv.index, typeName(Type.getType(lv.desc)));
+            }
+        }
+
+        // Single shared stack for this method
         Deque<String> stack = new ArrayDeque<>();
-        int tempCount = 0;
+
+        // Single shared temp counter for this method — MUST be outside the loop
+        int[] tempCtr = {0};
 
         for (AbstractInsnNode node : mn.instructions) {
             if (node instanceof LabelNode) {
@@ -109,8 +117,7 @@ public class JimpleHelper {
             }
 
             int op = node.getOpcode();
-            String line = decompile(node, op, stack, localNames, labels, mn, new int[]{tempCount});
-            // extract updated tempCount through side-effects tracked in array
+            String line = decompile(node, op, stack, localNames, localTypes, labels, mn, tempCtr);
             if (line != null && !line.isEmpty()) {
                 for (String l : line.split("\n")) {
                     if (!l.isEmpty()) System.out.println("  " + l + ";");
@@ -123,9 +130,11 @@ public class JimpleHelper {
     static String decompile(AbstractInsnNode node, int op,
                              Deque<String> stack,
                              Map<Integer, String> locals,
+                             Map<Integer, String> localTypes,
                              Map<AbstractInsnNode, String> labels,
                              MethodNode mn,
                              int[] tempCtr) {
+
         // ── Constants / literals ────────────────────────────────────────────
         if (node instanceof InsnNode) {
             switch (op) {
@@ -144,29 +153,43 @@ public class JimpleHelper {
                 case Opcodes.DCONST_0:  stack.push("0.0"); return null;
                 case Opcodes.DCONST_1:  stack.push("1.0"); return null;
                 case Opcodes.ACONST_NULL: stack.push("null"); return null;
-                // Arithmetic
-                case Opcodes.IADD: case Opcodes.LADD: case Opcodes.FADD: case Opcodes.DADD:
-                    return binop(stack, "+", typeForOp(op), tempCtr);
-                case Opcodes.ISUB: case Opcodes.LSUB: case Opcodes.FSUB: case Opcodes.DSUB:
-                    return binop(stack, "-", typeForOp(op), tempCtr);
-                case Opcodes.IMUL: case Opcodes.LMUL: case Opcodes.FMUL: case Opcodes.DMUL:
-                    return binop(stack, "*", typeForOp(op), tempCtr);
-                case Opcodes.IDIV: case Opcodes.LDIV: case Opcodes.FDIV: case Opcodes.DDIV:
-                    return binop(stack, "/", typeForOp(op), tempCtr);
-                case Opcodes.IREM: case Opcodes.LREM: case Opcodes.FREM: case Opcodes.DREM:
-                    return binop(stack, "%", typeForOp(op), tempCtr);
+
+                // Arithmetic — use typeForOp for each opcode explicitly
+                case Opcodes.IADD: return binop(stack, "+", "int", tempCtr);
+                case Opcodes.LADD: return binop(stack, "+", "long", tempCtr);
+                case Opcodes.FADD: return binop(stack, "+", "float", tempCtr);
+                case Opcodes.DADD: return binop(stack, "+", "double", tempCtr);
+                case Opcodes.ISUB: return binop(stack, "-", "int", tempCtr);
+                case Opcodes.LSUB: return binop(stack, "-", "long", tempCtr);
+                case Opcodes.FSUB: return binop(stack, "-", "float", tempCtr);
+                case Opcodes.DSUB: return binop(stack, "-", "double", tempCtr);
+                case Opcodes.IMUL: return binop(stack, "*", "int", tempCtr);
+                case Opcodes.LMUL: return binop(stack, "*", "long", tempCtr);
+                case Opcodes.FMUL: return binop(stack, "*", "float", tempCtr);
+                case Opcodes.DMUL: return binop(stack, "*", "double", tempCtr);
+                case Opcodes.IDIV: return binop(stack, "/", "int", tempCtr);
+                case Opcodes.LDIV: return binop(stack, "/", "long", tempCtr);
+                case Opcodes.FDIV: return binop(stack, "/", "float", tempCtr);
+                case Opcodes.DDIV: return binop(stack, "/", "double", tempCtr);
+                case Opcodes.IREM: return binop(stack, "%", "int", tempCtr);
+                case Opcodes.LREM: return binop(stack, "%", "long", tempCtr);
+                case Opcodes.FREM: return binop(stack, "%", "float", tempCtr);
+                case Opcodes.DREM: return binop(stack, "%", "double", tempCtr);
                 case Opcodes.ISHL: case Opcodes.LSHL: return binop(stack, "<<", "int", tempCtr);
                 case Opcodes.ISHR: case Opcodes.LSHR: return binop(stack, ">>", "int", tempCtr);
                 case Opcodes.IUSHR: case Opcodes.LUSHR: return binop(stack, ">>>", "int", tempCtr);
                 case Opcodes.IAND: case Opcodes.LAND: return binop(stack, "&", "int", tempCtr);
                 case Opcodes.IOR:  case Opcodes.LOR:  return binop(stack, "|", "int", tempCtr);
                 case Opcodes.IXOR: case Opcodes.LXOR: return binop(stack, "^", "int", tempCtr);
+
                 case Opcodes.INEG: case Opcodes.LNEG: case Opcodes.FNEG: case Opcodes.DNEG: {
                     String v = stackPop(stack, "?");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return typeForOp(op) + " " + t + " = -" + v;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return typeForOp(op) + " " + tp + " = -" + v;
                 }
+
+                // Conversions
                 case Opcodes.I2L: case Opcodes.I2F: case Opcodes.I2D:
                 case Opcodes.L2I: case Opcodes.L2F: case Opcodes.L2D:
                 case Opcodes.F2I: case Opcodes.F2L: case Opcodes.F2D:
@@ -174,27 +197,29 @@ public class JimpleHelper {
                 case Opcodes.I2B: case Opcodes.I2C: case Opcodes.I2S: {
                     String v = stackPop(stack, "?");
                     String castType = castTarget(op);
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return castType + " " + t + " = (" + castType + ") " + v;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return castType + " " + tp + " = (" + castType + ") " + v;
                 }
+
                 case Opcodes.IRETURN: case Opcodes.LRETURN:
                 case Opcodes.FRETURN: case Opcodes.DRETURN:
                 case Opcodes.ARETURN:
                     return "return " + stackPop(stack, "?");
                 case Opcodes.RETURN:
                     return "return";
+
                 case Opcodes.ARRAYLENGTH: {
                     String arr = stackPop(stack, "arr");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return "int " + t + " = lengthof " + arr;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return "int " + tp + " = lengthof " + arr;
                 }
                 case Opcodes.ATHROW: {
                     return "throw " + stackPop(stack, "exc");
                 }
                 case Opcodes.POP: case Opcodes.POP2:
-                    stackPop(stack, "_ignored");
+                    stackPop(stack, "_");
                     return null;
                 case Opcodes.DUP: case Opcodes.DUP_X1: case Opcodes.DUP_X2:
                 case Opcodes.DUP2: case Opcodes.DUP2_X1: case Opcodes.DUP2_X2:
@@ -206,6 +231,8 @@ public class JimpleHelper {
                         stack.push(a); stack.push(b);
                     }
                     return null;
+
+                // Array stores: arr[idx] = val
                 case Opcodes.BASTORE: case Opcodes.CASTORE: case Opcodes.SASTORE:
                 case Opcodes.IASTORE: case Opcodes.LASTORE: case Opcodes.FASTORE:
                 case Opcodes.DASTORE: case Opcodes.AASTORE: {
@@ -214,36 +241,59 @@ public class JimpleHelper {
                     String arr = stackPop(stack, "arr");
                     return arr + "[" + idx + "] = " + val;
                 }
+                // Array loads: t = arr[idx]
                 case Opcodes.BALOAD: case Opcodes.CALOAD: case Opcodes.SALOAD:
                 case Opcodes.IALOAD: case Opcodes.LALOAD: case Opcodes.FALOAD:
                 case Opcodes.DALOAD: case Opcodes.AALOAD: {
                     String idx = stackPop(stack, "idx");
                     String arr = stackPop(stack, "arr");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return "? " + t + " = " + arr + "[" + idx + "]";
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return arrayElemType(op) + " " + tp + " = " + arr + "[" + idx + "]";
                 }
+
                 case Opcodes.MONITORENTER: return "entermonitor " + stackPop(stack, "obj");
                 case Opcodes.MONITOREXIT:  return "exitmonitor "  + stackPop(stack, "obj");
+
+                // LCMP, FCMPL, FCMPG, DCMPL, DCMPG → comparison result on stack
+                case Opcodes.LCMP: case Opcodes.FCMPL: case Opcodes.FCMPG:
+                case Opcodes.DCMPL: case Opcodes.DCMPG: {
+                    String r = stackPop(stack, "r");
+                    String l = stackPop(stack, "l");
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return "int " + tp + " = " + l + " cmp " + r;
+                }
             }
         }
 
-        // ── Int constants ───────────────────────────────────────────────────
+        // ── BIPUSH / SIPUSH ─────────────────────────────────────────────────
         if (node instanceof IntInsnNode ii) {
-            stack.push(String.valueOf(ii.operand));
-            return null;
+            if (op == Opcodes.NEWARRAY) {
+                // NEWARRAY: create a primitive array. Operand is the array type code.
+                String elemType = newArrayType(ii.operand);
+                String cnt = stackPop(stack, "cnt");
+                String tp = "t" + (++tempCtr[0]);
+                stack.push(tp);
+                return elemType + "[] " + tp + " = newarray " + elemType + "[" + cnt + "]";
+            } else {
+                // BIPUSH or SIPUSH — push integer literal
+                stack.push(String.valueOf(ii.operand));
+                return null;
+            }
         }
 
-        // ── LDC (string/class/numeric constant) ─────────────────────────────
+        // ── LDC (string / class / numeric constant) ─────────────────────────
         if (node instanceof LdcInsnNode ldc) {
             String val;
-            if (ldc.cst instanceof String s) val = "\"" + s + "\"";
-            else                              val = String.valueOf(ldc.cst);
+            if (ldc.cst instanceof String s)  val = "\"" + s + "\"";
+            else if (ldc.cst instanceof Type)  val = ((Type) ldc.cst).getClassName() + ".class";
+            else                               val = String.valueOf(ldc.cst);
             stack.push(val);
             return null;
         }
 
-        // ── local variable load/store ────────────────────────────────────────
+        // ── Local variable load / store ──────────────────────────────────────
         if (node instanceof VarInsnNode vi) {
             String localName = locals.getOrDefault(vi.var, "v" + vi.var);
             switch (op) {
@@ -253,15 +303,18 @@ public class JimpleHelper {
                 case Opcodes.ISTORE: case Opcodes.LSTORE:
                 case Opcodes.FSTORE: case Opcodes.DSTORE: case Opcodes.ASTORE: {
                     String rhs = stackPop(stack, "?");
-                    String type = storeType(op);
-                    // avoid self-assignment
+                    // avoid self-assignment (e.g. v0 = v0)
                     if (rhs.equals(localName)) return null;
+                    // Use the declared type from the local variable table;
+                    // fall back to generic store type if not available.
+                    String type = localTypes.getOrDefault(vi.var, storeType(op));
                     return type + " " + localName + " = " + rhs;
                 }
+                case Opcodes.RET: return "ret " + localName;
             }
         }
 
-        // ── IINC ────────────────────────────────────────────────────────────
+        // ── IINC ─────────────────────────────────────────────────────────────
         if (node instanceof IincInsnNode inc) {
             String local = locals.getOrDefault(inc.var, "v" + inc.var);
             int amt = inc.incr;
@@ -269,15 +322,15 @@ public class JimpleHelper {
             else          return local + " = " + local + " - " + Math.abs(amt);
         }
 
-        // ── Field access ─────────────────────────────────────────────────────
+        // ── Field access ──────────────────────────────────────────────────────
         if (node instanceof FieldInsnNode fi) {
             String owner = fi.owner.replace('/', '.');
             String field = owner + "." + fi.name;
             switch (op) {
                 case Opcodes.GETSTATIC: {
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return typeName(Type.getType(fi.desc)) + " " + t + " = " + field;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return typeName(Type.getType(fi.desc)) + " " + tp + " = " + field;
                 }
                 case Opcodes.PUTSTATIC: {
                     String v = stackPop(stack, "?");
@@ -285,9 +338,9 @@ public class JimpleHelper {
                 }
                 case Opcodes.GETFIELD: {
                     String obj = stackPop(stack, "this");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return typeName(Type.getType(fi.desc)) + " " + t + " = " + obj + "." + fi.name;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return typeName(Type.getType(fi.desc)) + " " + tp + " = " + obj + "." + fi.name;
                 }
                 case Opcodes.PUTFIELD: {
                     String v   = stackPop(stack, "?");
@@ -297,27 +350,50 @@ public class JimpleHelper {
             }
         }
 
-        // ── Method calls ─────────────────────────────────────────────────────
+        // ── Method calls ──────────────────────────────────────────────────────
         if (node instanceof MethodInsnNode mi) {
             Type[] argTypes = Type.getArgumentTypes(mi.desc);
             Type   retT     = Type.getReturnType(mi.desc);
+
+            // Pop args in reverse order of declaration
             List<String> argVals = new ArrayList<>();
             for (int i = argTypes.length - 1; i >= 0; i--) argVals.add(0, stackPop(stack, "a" + i));
-            String obj = (op == Opcodes.INVOKESTATIC) ? null : stackPop(stack, "obj");
+
+            boolean isStatic = (op == Opcodes.INVOKESTATIC);
+            String obj = isStatic ? null : stackPop(stack, "obj");
+
             String shortName = mi.owner.replace('/', '.') + "." + mi.name;
             String callExpr  = shortName + "(" + String.join(", ", argVals) + ")";
+
             if (retT.getSort() == Type.VOID) {
-                return (obj != null ? obj + ".<" + callExpr + ">" : callExpr);
+                // void call — emit as statement with optional receiver
+                if (obj != null) return obj + "." + mi.name + "(" + String.join(", ", argVals) + ")";
+                return callExpr;
             } else {
-                String t = "t" + (++tempCtr[0]);
-                stack.push(t);
-                String prefix = obj != null ? obj + ".<" : "";
-                String suffix = obj != null ? ">" : "";
-                return typeName(retT) + " " + t + " = " + prefix + callExpr + suffix;
+                // non-void — assign result to temp
+                String tp = "t" + (++tempCtr[0]);
+                stack.push(tp);
+                if (obj != null) {
+                    return typeName(retT) + " " + tp + " = " + obj + "." + mi.name + "(" + String.join(", ", argVals) + ")";
+                }
+                return typeName(retT) + " " + tp + " = " + callExpr;
             }
         }
 
-        // ── Jumps / branches ─────────────────────────────────────────────────
+        // ── InvokeDynamic ─────────────────────────────────────────────────────
+        if (node instanceof InvokeDynamicInsnNode id) {
+            Type[] argTypes = Type.getArgumentTypes(id.desc);
+            Type   retT     = Type.getReturnType(id.desc);
+            List<String> argVals = new ArrayList<>();
+            for (int i = argTypes.length - 1; i >= 0; i--) argVals.add(0, stackPop(stack, "a" + i));
+            String callExpr = "invokedynamic " + id.name + "(" + String.join(", ", argVals) + ")";
+            if (retT.getSort() == Type.VOID) return callExpr;
+            String tp = "t" + (++tempCtr[0]);
+            stack.push(tp);
+            return typeName(retT) + " " + tp + " = " + callExpr;
+        }
+
+        // ── Jumps / branches ──────────────────────────────────────────────────
         if (node instanceof JumpInsnNode ji) {
             String target = labels.getOrDefault(ji.label, "L?");
             switch (op) {
@@ -338,52 +414,78 @@ public class JimpleHelper {
                 case Opcodes.IF_ICMPLE: { String r=stackPop(stack,"r"),l=stackPop(stack,"l"); return "if "+l+" <= "+r+" goto "+target; }
                 case Opcodes.IF_ACMPEQ: { String r=stackPop(stack,"r"),l=stackPop(stack,"l"); return "if "+l+" == "+r+" goto "+target; }
                 case Opcodes.IF_ACMPNE: { String r=stackPop(stack,"r"),l=stackPop(stack,"l"); return "if "+l+" != "+r+" goto "+target; }
+                case Opcodes.JSR: return "jsr " + target;
             }
         }
 
-        // ── Type instructions ─────────────────────────────────────────────────
+        // ── TableSwitch ───────────────────────────────────────────────────────
+        if (node instanceof TableSwitchInsnNode ts) {
+            String key = stackPop(stack, "key");
+            StringBuilder sb = new StringBuilder("switch (" + key + ") {");
+            for (int i = 0; i < ts.labels.size(); i++) {
+                String lbl = labels.getOrDefault(ts.labels.get(i), "L?");
+                sb.append(" case ").append(ts.min + i).append(": goto ").append(lbl).append(";");
+            }
+            sb.append(" default: goto ").append(labels.getOrDefault(ts.dflt, "L?")).append(" }");
+            return sb.toString();
+        }
+
+        // ── LookupSwitch ──────────────────────────────────────────────────────
+        if (node instanceof LookupSwitchInsnNode ls) {
+            String key = stackPop(stack, "key");
+            StringBuilder sb = new StringBuilder("switch (" + key + ") {");
+            for (int i = 0; i < ls.keys.size(); i++) {
+                String lbl = labels.getOrDefault(ls.labels.get(i), "L?");
+                sb.append(" case ").append(ls.keys.get(i)).append(": goto ").append(lbl).append(";");
+            }
+            sb.append(" default: goto ").append(labels.getOrDefault(ls.dflt, "L?")).append(" }");
+            return sb.toString();
+        }
+
+        // ── Type instructions ──────────────────────────────────────────────────
         if (node instanceof TypeInsnNode ti) {
             String cls = ti.desc.replace('/', '.');
             switch (op) {
                 case Opcodes.NEW: {
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return cls + " " + t + " = new " + cls;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return cls + " " + tp + " = new " + cls;
                 }
                 case Opcodes.CHECKCAST: {
                     String v = stackPop(stack, "?");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return cls + " " + t + " = (" + cls + ") " + v;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return cls + " " + tp + " = (" + cls + ") " + v;
                 }
                 case Opcodes.INSTANCEOF: {
                     String v = stackPop(stack, "?");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return "int " + t + " = " + v + " instanceof " + cls;
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return "int " + tp + " = " + v + " instanceof " + cls;
                 }
                 case Opcodes.ANEWARRAY: {
                     String cnt = stackPop(stack, "cnt");
-                    String t = "t" + (++tempCtr[0]);
-                    stack.push(t);
-                    return cls + "[] " + t + " = new " + cls + "[" + cnt + "]";
+                    String tp = "t" + (++tempCtr[0]);
+                    stack.push(tp);
+                    return cls + "[] " + tp + " = newarray " + cls + "[" + cnt + "]";
                 }
             }
         }
 
-        // ── Multianewarray ─────────────────────────────────────────────────
+        // ── Multianewarray ─────────────────────────────────────────────────────
         if (node instanceof MultiANewArrayInsnNode ma) {
             List<String> dims = new ArrayList<>();
             for (int i = 0; i < ma.dims; i++) dims.add(0, stackPop(stack, "d" + i));
-            String t = "t" + (++tempCtr[0]);
-            stack.push(t);
-            return ma.desc + " " + t + " = new " + ma.desc + dims;
+            String tp = "t" + (++tempCtr[0]);
+            stack.push(tp);
+            String desc = ma.desc.replace('/', '.');
+            return desc + " " + tp + " = newmultiarray " + desc + dims;
         }
 
-        return null; // unknown opcode — skip
+        return null; // unknown or unhandled opcode — skip
     }
 
-    // ── Helpers ──────────────────────────────────────────────────────────────
+    // ── Helpers ───────────────────────────────────────────────────────────────
 
     static String binop(Deque<String> stack, String op, String type, int[] ctr) {
         String r = stackPop(stack, "r");
@@ -397,11 +499,17 @@ public class JimpleHelper {
         return stack.isEmpty() ? fallback : stack.pop();
     }
 
+    /** Returns the result type of an arithmetic opcode using EXPLICIT opcode comparison. */
     static String typeForOp(int op) {
-        if (op >= Opcodes.LADD && op <= Opcodes.LXOR) return "long";
-        if (op >= Opcodes.FADD && op <= Opcodes.FREM) return "float";
-        if (op >= Opcodes.DADD && op <= Opcodes.DREM) return "double";
-        return "int";
+        switch (op) {
+            case Opcodes.LADD: case Opcodes.LSUB: case Opcodes.LMUL: case Opcodes.LDIV:
+            case Opcodes.LREM: case Opcodes.LNEG: return "long";
+            case Opcodes.FADD: case Opcodes.FSUB: case Opcodes.FMUL: case Opcodes.FDIV:
+            case Opcodes.FREM: case Opcodes.FNEG: return "float";
+            case Opcodes.DADD: case Opcodes.DSUB: case Opcodes.DMUL: case Opcodes.DDIV:
+            case Opcodes.DREM: case Opcodes.DNEG: return "double";
+            default: return "int";
+        }
     }
 
     static String storeType(int op) {
@@ -424,6 +532,39 @@ public class JimpleHelper {
             case Opcodes.I2C: return "char";
             case Opcodes.I2S: return "short";
             default: return "int";
+        }
+    }
+
+    /** Element type string for array load opcodes. */
+    static String arrayElemType(int op) {
+        switch (op) {
+            case Opcodes.LALOAD: return "long";
+            case Opcodes.FALOAD: return "float";
+            case Opcodes.DALOAD: return "double";
+            case Opcodes.BALOAD: return "byte";
+            case Opcodes.CALOAD: return "char";
+            case Opcodes.SALOAD: return "short";
+            case Opcodes.AALOAD: return "Object";
+            default:             return "int";  // IALOAD
+        }
+    }
+
+    /**
+     * Maps NEWARRAY operand type code → element type name.
+     * Operand codes are defined in Opcodes: T_BOOLEAN=4, T_CHAR=5, T_FLOAT=6,
+     * T_DOUBLE=7, T_BYTE=8, T_SHORT=9, T_INT=10, T_LONG=11.
+     */
+    static String newArrayType(int typeCode) {
+        switch (typeCode) {
+            case 4:  return "boolean";
+            case 5:  return "char";
+            case 6:  return "float";
+            case 7:  return "double";
+            case 8:  return "byte";
+            case 9:  return "short";
+            case 10: return "int";
+            case 11: return "long";
+            default: return "?";
         }
     }
 

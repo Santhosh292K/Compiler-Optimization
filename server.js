@@ -98,59 +98,176 @@ function generateTAC(code) {
   };
 
   parseToplevel(ctx);
-  return tac.length ? tac : ['  ; (no statements detected)'];
+  const cleaned = collapseSingleUseTemps(tac);
+  return cleaned.length ? cleaned : ['  ; (no statements detected)'];
 }
 
-const TYPE_KW = new Set(['int', 'void', 'float', 'double', 'char', 'long', 'short', 'unsigned', 'boolean', 'String']);
+// ── collapseSingleUseTemps ────────────────────────────────────────────────────
+// After the recursive-descent parser runs, the TAC often has patterns like:
+//   t1 = 50 * 4
+//   x  = t1
+// where t1 is introduced merely to carry a result into a named variable.
+// If a temp is defined exactly once AND referenced exactly once (on the very
+// next instruction as a plain `dest = tN` copy), we merge them:
+//   x = 50 * 4
+// This keeps 3-address structure but removes useless indirections.
+// ─────────────────────────────────────────────────────────────────────────────
+function collapseSingleUseTemps(tac) {
+  let result = [...tac];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < result.length - 1; i++) {
+      // Match a temp definition:  "  tN = <rhs>"  (no CALL, no GOTO etc.)
+      const defM = result[i].match(/^(\s+)(t\d+)\s*=\s*(.+)$/);
+      if (!defM) continue;
+      const [, indent, tmp, rhs] = defM;
+      // Skip if rhs contains the temp itself (self-referential) or is a CALL
+      if (rhs.includes(tmp)) continue;
+      // Count ALL occurrences of this temp name across the whole list
+      const re = new RegExp(`\\b${tmp}\\b`);
+      let totalUses = 0;
+      for (const line of result) {
+        const matches = line.match(new RegExp(`\\b${tmp}\\b`, 'g'));
+        if (matches) totalUses += matches.length;
+      }
+      // The definition line itself counts as one occurrence, so net uses = totalUses - 1
+      if (totalUses !== 2) continue; // must appear exactly twice: def + one use
+
+      // The single use must be on the very next non-label line as `  dest = tN`
+      const useM = result[i + 1].match(new RegExp(`^(\\s+)(\\w[\\w.\\[\\]]*)\\s*=\\s*${tmp}\\s*$`));
+      if (!useM) continue;
+      const [, ind2, dest] = useM;
+      // Merge: replace the use-line with `dest = rhs`, remove the def-line
+      result[i + 1] = `${ind2}${dest} = ${rhs}`;
+      result.splice(i, 1);
+      changed = true;
+      break;
+    }
+  }
+  return result;
+}
+
+const TYPE_KW = new Set(['int', 'void', 'float', 'double', 'char', 'long', 'short', 'unsigned', 'byte', 'boolean', 'String', 'var', 'Object', 'auto']);
+
 
 function parseToplevel(ctx) {
   while (ctx.pos < ctx.tok.length) {
     const t = ctx.peek();
     if (!t) break;
-    // class declaration
-    if (t.value === 'class') {
+
+    // closing brace – end of class/block
+    if (t.value === '}') { ctx.consume(); return; }
+
+    // annotations: @Override, @SuppressWarnings("...") …
+    if (t.value === '@') {
       ctx.consume();
-      const name = ctx.peek()?.type === 'IDENT' ? ctx.consume().value : 'Class';
-      // skip until opening brace
-      while (ctx.pos < ctx.tok.length && ctx.peek().value !== '{') ctx.consume();
+      if (ctx.peekType('IDENT')) ctx.consume();
+      if (ctx.peekVal('(')) {
+        let d = 1; ctx.consume();
+        while (ctx.pos < ctx.tok.length && d > 0) {
+          const v = ctx.consume().value;
+          if (v === '(') d++; if (v === ')') d--;
+        }
+      }
+      continue;
+    }
+
+    // visibility / modifier keywords alone on a token
+    if (['public', 'private', 'protected', 'static', 'final', 'abstract',
+      'synchronized', 'native', 'transient', 'volatile', 'strictfp'].includes(t.value)) {
+      ctx.consume(); continue;
+    }
+
+    // class / interface / enum declaration
+    if (t.value === 'class' || t.value === 'interface' || t.value === 'enum') {
+      ctx.consume();
+      if (ctx.peek()?.type === 'IDENT') ctx.consume();          // name
+      // skip generics, extends, implements …
+      while (ctx.pos < ctx.tok.length && ctx.peek().value !== '{' && ctx.peek().value !== ';') ctx.consume();
       if (ctx.peekVal('{')) { ctx.consume(); parseToplevel(ctx); }
       continue;
     }
-    // closing brace of class/block
-    if (t.value === '}') { ctx.consume(); return; }
-    // function/method definition: detect by TYPE IDENT ( 
-    if ((TYPE_KW.has(t.value) || t.type === 'KEYWORD' || t.type === 'IDENT') &&
-      ctx.peek(1)?.type === 'IDENT' && ctx.peek(2)?.value === '(') {
-      const retType = ctx.consume().value;
-      const fname = ctx.consume().value;
-      // consume params
-      let depth = 0;
-      const params = [];
-      ctx.consume(); // '('
-      while (ctx.pos < ctx.tok.length && !(ctx.peekVal(')') && depth === 0)) {
-        const p = ctx.consume();
-        if (p.value === '(') depth++;
-        if (p.value === ')') depth--;
-        if (p.type === 'IDENT' && ctx.peek()?.value !== ',' && ctx.peek()?.value !== ')') params.push(p.value);
+
+    // function / method definition: TYPE [<generics>] [[] ] IDENT (
+    // We look ahead to find the pattern  <type-ish> <IDENT> (
+    if (TYPE_KW.has(t.value) || t.type === 'KEYWORD' || t.type === 'IDENT') {
+      // Scan forward to find IDENT followed by '('
+      let la = 0;
+      // skip generic return type  <T>
+      if (ctx.peek(la)?.value === '<') {
+        let d = 1; la++;
+        while (la < 30 && d > 0) {
+          const v = ctx.peek(la)?.value;
+          if (v === '<') d++; if (v === '>') d--;
+          la++;
+        }
       }
-      ctx.expect(')');
-      // might have 'throws ...' or no body
-      while (ctx.pos < ctx.tok.length && !ctx.peekVal('{') && !ctx.peekVal(';')) ctx.consume();
-      if (ctx.peekVal('{')) {
-        ctx.consume();
-        ctx.tac.push(`ENTER ${fname}`);
-        if (params.length) ctx.tac.push(`  PARAM ${params.join(', ')}`);
-        parseBlock(ctx);
-        ctx.tac.push(`EXIT ${fname}`);
-      } else {
-        ctx.expect(';');
+      // skip type (may be multi-word in C: unsigned long)
+      let retLa = la;
+      while (la < 10 && ctx.peek(la)?.type === 'KEYWORD' && TYPE_KW.has(ctx.peek(la)?.value)) la++;
+      if (la === retLa) la++;   // consume at least the first token as return type
+      // skip array brackets on return type
+      while (ctx.peek(la)?.value === '[' && ctx.peek(la + 1)?.value === ']') la += 2;
+      const nameTok = ctx.peek(la);
+      const parenTok = ctx.peek(la + 1);
+      if (nameTok?.type === 'IDENT' && parenTok?.value === '(') {
+        // consume up to and including function name
+        for (let i = 0; i < la; i++) ctx.consume();
+        const fname = ctx.consume().value;
+        ctx.consume(); // '('
+        // Parse param list: collect IDENT tokens that FOLLOW a type keyword/ident
+        const params = [];
+        let depth = 0;
+        let lastWasType = false;
+        while (ctx.pos < ctx.tok.length && !(ctx.peekVal(')') && depth === 0)) {
+          const p = ctx.peek();
+          if (p.value === '(') { depth++; ctx.consume(); lastWasType = false; continue; }
+          if (p.value === ')') { depth--; ctx.consume(); lastWasType = false; continue; }
+          if (p.value === ',') { ctx.consume(); lastWasType = false; continue; }
+          // array brackets following a type or after param name
+          if (p.value === '[' || p.value === ']' || p.value === '*' || p.value === '&') { ctx.consume(); continue; }
+          // generics on param type e.g. List<Integer> list
+          if (p.value === '<') {
+            let d = 1; ctx.consume();
+            while (ctx.pos < ctx.tok.length && d > 0) {
+              const v = ctx.consume().value;
+              if (v === '<') d++; if (v === '>') d--;
+            }
+            continue;
+          }
+          // varargs: int...
+          if (p.value === '.') { ctx.consume(); continue; }
+          if (p.type === 'IDENT' || p.type === 'KEYWORD') {
+            ctx.consume();
+            if (lastWasType && depth === 0) {
+              // this token is the param NAME (follows a type)
+              params.push(p.value);
+              lastWasType = false;
+            } else {
+              lastWasType = true;  // this is a type token; next IDENT will be the name
+            }
+          } else {
+            ctx.consume(); lastWasType = false;
+          }
+        }
+        ctx.expect(')');
+        // skip throws / interface method extras
+        while (ctx.pos < ctx.tok.length && !ctx.peekVal('{') && !ctx.peekVal(';')) ctx.consume();
+        if (ctx.peekVal('{')) {
+          ctx.consume();
+          ctx.tac.push(`ENTER ${fname}`);
+          if (params.length) ctx.tac.push(`  PARAM ${params.join(', ')}`);
+          parseBlock(ctx);
+          ctx.tac.push(`EXIT ${fname}`);
+        } else {
+          ctx.expect(';');
+        }
+        continue;
       }
-      continue;
     }
-    // skip visibility modifiers and annotations
-    if (['public', 'private', 'protected', 'static', 'final', '@'].includes(t.value) || t.type === 'OTHER') {
-      ctx.consume(); continue;
-    }
+
+    // fallback – skip one token
     ctx.consume();
   }
 }
@@ -166,14 +283,38 @@ function parseStatement(ctx) {
   const t = ctx.peek();
   if (!t) return;
 
-  // Skip modifiers
-  if (['public', 'private', 'protected', 'static', 'final', 'synchronized', '@'].includes(t.value)) {
+  // Skip lone modifiers / annotations
+  if (['public', 'private', 'protected', 'static', 'final', 'abstract',
+    'synchronized', 'native', 'transient', 'volatile'].includes(t.value)) {
     ctx.consume(); return;
   }
-  // Closing brace — end of block
+  if (t.value === '@') {
+    ctx.consume();
+    if (ctx.peekType('IDENT')) ctx.consume();
+    if (ctx.peekVal('(')) {
+      let d = 1; ctx.consume();
+      while (ctx.pos < ctx.tok.length && d > 0) {
+        const v = ctx.consume().value;
+        if (v === '(') d++; if (v === ')') d--;
+      }
+    }
+    return;
+  }
+
+  // Closing brace – end of block
   if (t.value === '}') return;
 
-  // return statement
+  // Empty statement
+  if (t.value === ';') { ctx.consume(); return; }
+
+  // Labelled statement (e.g. outer: for ...)
+  if (t.type === 'IDENT' && ctx.peek(1)?.value === ':') {
+    ctx.tac.push(`${t.value}:`);
+    ctx.consume(); ctx.consume();
+    parseStatement(ctx); return;
+  }
+
+  // return
   if (t.value === 'return') {
     ctx.consume();
     if (!ctx.peekVal(';')) {
@@ -185,22 +326,35 @@ function parseStatement(ctx) {
     ctx.expect(';'); return;
   }
 
+  // break / continue
+  if (t.value === 'break' || t.value === 'continue') {
+    ctx.consume();
+    if (ctx.peekType('IDENT')) ctx.consume(); // optional label
+    ctx.tac.push(`  ${t.value.toUpperCase()}`);
+    ctx.expect(';'); return;
+  }
+
+  // throw
+  if (t.value === 'throw') {
+    ctx.consume();
+    const val = parseExpr(ctx);
+    ctx.tac.push(`  THROW ${val}`);
+    ctx.expect(';'); return;
+  }
+
   // for loop
   if (t.value === 'for') {
     ctx.consume(); ctx.expect('(');
-    // init
     if (!ctx.peekVal(';')) parseStatement(ctx); else ctx.consume();
     const condLabel = ctx.newLabel();
     const bodyLabel = ctx.newLabel();
     const afterLabel = ctx.newLabel();
     ctx.tac.push(`${condLabel}:`);
-    // cond
     if (!ctx.peekVal(';')) {
       const cond = parseExpr(ctx);
       ctx.tac.push(`  IF NOT ${cond} GOTO ${afterLabel}`);
     }
     ctx.expect(';');
-    // incr (defer)
     const incrToks = [];
     let d = 0;
     while (ctx.pos < ctx.tok.length && !(ctx.peekVal(')') && d === 0)) {
@@ -211,7 +365,6 @@ function parseStatement(ctx) {
     ctx.expect(')');
     ctx.tac.push(`${bodyLabel}:`);
     if (ctx.peekVal('{')) { ctx.consume(); parseBlock(ctx); } else parseStatement(ctx);
-    // emit incr
     emitIncrTokens(ctx, incrToks);
     ctx.tac.push(`  GOTO ${condLabel}`);
     ctx.tac.push(`${afterLabel}:`);
@@ -232,7 +385,20 @@ function parseStatement(ctx) {
     return;
   }
 
-  // if statement
+  // do-while loop
+  if (t.value === 'do') {
+    ctx.consume();
+    const doLabel = ctx.newLabel();
+    ctx.tac.push(`${doLabel}:`);
+    if (ctx.peekVal('{')) { ctx.consume(); parseBlock(ctx); } else parseStatement(ctx);
+    ctx.expect('while'); ctx.expect('(');
+    const cond = parseExpr(ctx);
+    ctx.expect(')'); ctx.expect(';');
+    ctx.tac.push(`  IF ${cond} GOTO ${doLabel}`);
+    return;
+  }
+
+  // if-else
   if (t.value === 'if') {
     ctx.consume(); ctx.expect('(');
     const cond = parseExpr(ctx);
@@ -250,43 +416,150 @@ function parseStatement(ctx) {
     return;
   }
 
-  // variable declaration: TYPE name [= expr] ;
-  if (TYPE_KW.has(t.value) || (t.type === 'KEYWORD' && ['int', 'float', 'double', 'char', 'boolean'].includes(t.value))) {
-    ctx.consume(); // type
-    // handle arrays/generics
-    while (ctx.peekVal('[') || ctx.peekVal('<')) {
-      if (ctx.peekVal('[')) { ctx.consume(); ctx.consume(); } // []
-      else { let d = 1; ctx.consume(); while (d > 0) { const v = ctx.consume().value; if (v === '<') d++; if (v === '>') d--; } }
+  // switch
+  if (t.value === 'switch') {
+    ctx.consume(); ctx.expect('(');
+    const val = parseExpr(ctx);
+    ctx.expect(')'); ctx.expect('{');
+    const exitLabel = ctx.newLabel();
+    ctx.tac.push(`  SWITCH ${val}`);
+    while (ctx.pos < ctx.tok.length && !ctx.peekVal('}')) {
+      if (ctx.peekVal('case')) {
+        ctx.consume();
+        const cv = parseExpr(ctx); ctx.expect(':');
+        ctx.tac.push(`  CASE ${cv}:`);
+      } else if (ctx.peekVal('default')) {
+        ctx.consume(); ctx.expect(':');
+        ctx.tac.push(`  DEFAULT:`);
+      } else if (ctx.peekVal('break')) {
+        ctx.consume(); ctx.expect(';');
+        ctx.tac.push(`  GOTO ${exitLabel}`);
+      } else {
+        parseStatement(ctx);
+      }
     }
+    ctx.expect('}');
+    ctx.tac.push(`${exitLabel}:`);
+    return;
+  }
+
+  // try-catch-finally: skip body but note it
+  if (t.value === 'try') {
+    ctx.consume();
+    ctx.tac.push(`  ; try {`);
+    if (ctx.peekVal('{')) {
+      ctx.consume(); parseBlock(ctx);
+    }
+    ctx.tac.push(`  ; } catch/finally`);
+    while (ctx.peekVal('catch') || ctx.peekVal('finally')) {
+      ctx.consume();
+      if (ctx.peekVal('(')) {
+        let d1 = 1; ctx.consume();
+        while (ctx.pos < ctx.tok.length && d1 > 0) {
+          const v = ctx.consume().value;
+          if (v === '(') d1++; if (v === ')') d1--;
+        }
+      }
+      if (ctx.peekVal('{')) { ctx.consume(); parseBlock(ctx); }
+    }
+    return;
+  }
+
+  // variable declaration: TYPE [<generic>] [[] ] name [= expr] [, name2] ;
+  if (TYPE_KW.has(t.value) ||
+    (t.type === 'KEYWORD' && ['int', 'float', 'double', 'char', 'boolean', 'byte', 'short', 'long', 'void'].includes(t.value))) {
+    ctx.consume(); // type
+    // generics: List<Integer>
+    if (ctx.peekVal('<')) {
+      let d = 1; ctx.consume();
+      while (ctx.pos < ctx.tok.length && d > 0) {
+        const v = ctx.consume().value;
+        if (v === '<') d++; if (v === '>') d--;
+      }
+    }
+    // array type: int[]
+    while (ctx.peekVal('[') && ctx.peek(1)?.value === ']') { ctx.consume(); ctx.consume(); }
     if (!ctx.peekType('IDENT')) { skipToSemicolon(ctx); return; }
     const varName = ctx.consume().value;
-    // handle array decl
-    while (ctx.peekVal('[')) { ctx.consume(); ctx.consume(); }
-    if (ctx.peekVal('=')) {
-      ctx.consume();
-      // new array?
-      if (ctx.peekVal('new')) { ctx.consume(); skipToSemicolon(ctx); ctx.tac.push(`  ${varName} = new [...]`); return; }
-      const res = parseExpr(ctx);
-      ctx.tac.push(`  ${varName} = ${res}`);
-    } else {
-      ctx.tac.push(`  ${varName} = (default)`);
+    while (ctx.peekVal('[') && ctx.peek(1)?.value === ']') { ctx.consume(); ctx.consume(); }
+
+    function emitVarInit(vName) {
+      if (ctx.peekVal('=')) {
+        ctx.consume();
+        if (ctx.peekVal('new')) {
+          ctx.consume(); // 'new'
+          const cname = ctx.peek()?.type === 'IDENT' ? ctx.consume().value : 'Object';
+          // generics on new: new ArrayList<>()
+          if (ctx.peekVal('<')) {
+            let d = 1; ctx.consume();
+            while (ctx.pos < ctx.tok.length && d > 0) {
+              const v = ctx.consume().value;
+              if (v === '<') d++; if (v === '>') d--;
+            }
+          }
+          if (ctx.peekVal('[')) {
+            // new array: new int[n]
+            ctx.consume();
+            const sz = ctx.peekVal(']') ? '' : parseExpr(ctx);
+            ctx.expect(']');
+            ctx.tac.push(`  ${vName} = newarray ${cname}[${sz}]`);
+            // optional initialiser block {1,2,3}
+            if (ctx.peekVal('{')) {
+              let d = 1; ctx.consume();
+              while (ctx.pos < ctx.tok.length && d > 0) { const v = ctx.consume().value; if (v === '{') d++; if (v === '}') d--; }
+            }
+          } else if (ctx.peekVal('(')) {
+            // constructor call
+            const args = [];
+            ctx.consume();
+            let d = 0;
+            while (ctx.pos < ctx.tok.length && !(ctx.peekVal(')') && d === 0)) {
+              if (ctx.peekVal('(')) d++;
+              if (ctx.peekVal(')')) { if (d === 0) break; d--; }
+              if (ctx.peekVal(',') && d === 0) { ctx.consume(); continue; }
+              args.push(parseExpr(ctx));
+            }
+            ctx.expect(')');
+            if (args.length) ctx.tac.push(`  PARAM ${args.join(', ')}`);
+            ctx.tac.push(`  ${vName} = new ${cname}()`);
+          } else {
+            ctx.tac.push(`  ${vName} = new ${cname}`);
+          }
+        } else if (ctx.peekVal('{')) {
+          // array initialiser {1,2,3}
+          const elems = [];
+          ctx.consume();
+          while (!ctx.peekVal('}') && ctx.pos < ctx.tok.length) {
+            if (ctx.peekVal(',')) { ctx.consume(); continue; }
+            elems.push(parseExpr(ctx));
+          }
+          ctx.expect('}');
+          ctx.tac.push(`  ${vName} = {${elems.join(', ')}}`);
+        } else {
+          const res = parseExpr(ctx);
+          ctx.tac.push(`  ${vName} = ${res}`);
+        }
+      } else {
+        ctx.tac.push(`  ${vName} = 0`);
+      }
     }
-    // multiple declarations
+
+    emitVarInit(varName);
     while (ctx.peekVal(',')) {
       ctx.consume();
-      const v2 = ctx.peek()?.type === 'IDENT' ? ctx.consume().value : '_';
-      if (ctx.peekVal('=')) { ctx.consume(); const r2 = parseExpr(ctx); ctx.tac.push(`  ${v2} = ${r2}`); }
-      else ctx.tac.push(`  ${v2} = (default)`);
+      if (ctx.peek()?.type === 'IDENT') {
+        const v2 = ctx.consume().value;
+        emitVarInit(v2);
+      }
     }
     ctx.expect(';'); return;
   }
 
-  // assignment or function call
-  if (t.type === 'IDENT') {
-    const res = parseExpr(ctx);
-    if (!ctx.peekVal(';')) { /* expression statement may not end with ; */ }
+  // expression statement: assignment, function call, ++x, etc.
+  if (t.type === 'IDENT' || t.type === 'KEYWORD' ||
+    t.value === '++' || t.value === '--' || t.value === '(' || t.value === 'new') {
+    parseExpr(ctx);
     ctx.expect(';');
-    // If it's not already a temp assignment emitted by parseExpr, emit it as side-effect
     return;
   }
 
@@ -307,15 +580,26 @@ function skipToSemicolon(ctx) {
 
 function emitIncrTokens(ctx, toks) {
   if (toks.length === 0) return;
-  // Detect i++, i--, i += k
-  const s = toks.map(t => t.value).join('');
-  const inc = s.match(/^(\w+)\+\+$/); const dec = s.match(/^(\w+)--$/);
-  const addEq = s.match(/^(\w+)\+=(.+)$/); const subEq = s.match(/^(\w+)-=(.+)$/);
+  // Normalise: remove all spaces from token stream for robust matching
+  const s = toks.map(t => t.value).join('').replace(/\s+/g, '');
+  const inc = s.match(/^(\w+)\+\+$/);
+  const dec = s.match(/^(\w+)--$/);
+  const addEq = s.match(/^(\w+)\+=(.+)$/);
+  const subEq = s.match(/^(\w+)-=(.+)$/);
+  const mulEq = s.match(/^(\w+)\*=(.+)$/);
+  const divEq = s.match(/^(\w+)\/=(.+)$/);
   if (inc) ctx.tac.push(`  ${inc[1]} = ${inc[1]} + 1`);
   else if (dec) ctx.tac.push(`  ${dec[1]} = ${dec[1]} - 1`);
   else if (addEq) ctx.tac.push(`  ${addEq[1]} = ${addEq[1]} + ${addEq[2]}`);
   else if (subEq) ctx.tac.push(`  ${subEq[1]} = ${subEq[1]} - ${subEq[2]}`);
-  else ctx.tac.push(`  ${s}`);
+  else if (mulEq) { const tmp = ctx.newTemp(); ctx.tac.push(`  ${tmp} = ${mulEq[1]} * ${mulEq[2]}`); ctx.tac.push(`  ${mulEq[1]} = ${tmp}`); }
+  else if (divEq) { const tmp = ctx.newTemp(); ctx.tac.push(`  ${tmp} = ${divEq[1]} / ${divEq[2]}`); ctx.tac.push(`  ${divEq[1]} = ${tmp}`); }
+  else {
+    // Fall back to full expression parser on the deferred tokens
+    const clone = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, { tok: toks, pos: 0, tac: [] });
+    parseExpr(clone);
+    ctx.tac.push(...clone.tac);
+  }
 }
 
 // Expression parser — returns identifier/temp holding the result
@@ -324,20 +608,61 @@ function parseExpr(ctx) {
 }
 
 function parseAssign(ctx) {
+  // Remember how many TAC lines existed *before* we parse the LHS.
+  // This lets us detect if the LHS was an array access that emitted a
+  // spurious READ:  t = arr[idx]  --  which we must remove and replace
+  // with a direct STORE:  arr[idx] = rhs.
+  const tacLenBeforeLHS = ctx.tac.length;
   const left = parseOr(ctx);
   const op = ctx.peek();
-  if (op && ['=', '+=', '-=', '*=', '/=', '%='].includes(op.value)) {
+  const COMPOUND = new Set(['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=', '>>>=']);
+  if (op && COMPOUND.has(op.value)) {
     ctx.consume();
+
+    // ─── Resolve array / field LHS ───────────────────────────────────────
+    // If the last line emitted for the LHS is  "  left = arr[idx]"  then
+    // `left` is a READ temp.  Remove it and set assignTarget = arr[idx].
+    let assignTarget = left;
+    const lhsLastIdx = ctx.tac.length - 1;
+    if (lhsLastIdx >= tacLenBeforeLHS) {
+      const lastLhsLine = ctx.tac[lhsLastIdx];
+      // Match:  "  tN = expr[something]"  where tN === left
+      const arrM = lastLhsLine?.match(new RegExp(
+        `^(\\s+)${left.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(.+\\[.+\\])\\s*$`
+      ));
+      if (arrM) {
+        ctx.tac.splice(lhsLastIdx, 1); // remove spurious read
+        assignTarget = arrM[2];         // e.g.  a[i]  or  a[t3]
+      }
+    }
+    // ─────────────────────────────────────────────────────────────────────
+
     const right = parseAssign(ctx);
     if (op.value === '=') {
-      ctx.tac.push(`  ${left} = ${right}`);
+      ctx.tac.push(`  ${assignTarget} = ${right}`);
     } else {
-      const baseOp = op.value[0];
+      const baseOp = op.value.replace('=', '').replace(/^([+\-*\/&|^]|<<|>>>|>>).*/, '$1');
       const tmp = ctx.newTemp();
-      ctx.tac.push(`  ${tmp} = ${left} ${baseOp} ${right}`);
-      ctx.tac.push(`  ${left} = ${tmp}`);
+      ctx.tac.push(`  ${tmp} = ${assignTarget} ${baseOp} ${right}`);
+      ctx.tac.push(`  ${assignTarget} = ${tmp}`);
     }
-    return left;
+    return assignTarget;
+  }
+  // ternary: cond ? a : b
+  if (ctx.peekVal('?')) {
+    ctx.consume();
+    const thenV = parseAssign(ctx);
+    ctx.expect(':');
+    const elseV = parseAssign(ctx);
+    const tmp = ctx.newTemp();
+    const eL = ctx.newLabel(); const eE = ctx.newLabel();
+    ctx.tac.push(`  IF NOT ${left} GOTO ${eL}`);
+    ctx.tac.push(`  ${tmp} = ${thenV}`);
+    ctx.tac.push(`  GOTO ${eE}`);
+    ctx.tac.push(`${eL}:`);
+    ctx.tac.push(`  ${tmp} = ${elseV}`);
+    ctx.tac.push(`${eE}:`);
+    return tmp;
   }
   return left;
 }
@@ -355,21 +680,44 @@ function parseBinary(ctx, ops, next) {
 }
 
 const parseOr = (ctx) => parseBinary(ctx, ['||'], parseAnd);
-const parseAnd = (ctx) => parseBinary(ctx, ['&&'], parseEq);
+const parseAnd = (ctx) => parseBinary(ctx, ['&&'], parseBitOr);
+const parseBitOr = (ctx) => parseBinary(ctx, ['|'], parseBitXor);
+const parseBitXor = (ctx) => parseBinary(ctx, ['^'], parseBitAnd);
+const parseBitAnd = (ctx) => parseBinary(ctx, ['&'], parseEq);
 const parseEq = (ctx) => parseBinary(ctx, ['==', '!='], parseRel);
-const parseRel = (ctx) => parseBinary(ctx, ['<', '>', '<=', '>='], parseAdd);
+const parseRel = (ctx) => parseBinary(ctx, ['<', '>', '<=', '>='], parseShift);
+const parseShift = (ctx) => parseBinary(ctx, ['<<', '>>', '>>>'], parseAdd);
 const parseAdd = (ctx) => parseBinary(ctx, ['+', '-'], parseMul);
 const parseMul = (ctx) => parseBinary(ctx, ['*', '/', '%'], parseUnary);
 
 function parseUnary(ctx) {
-  if (ctx.peekVal('-') || ctx.peekVal('!') || ctx.peekVal('~')) {
+  const t = ctx.peek();
+  if (!t) return '?';
+
+  // cast:  (TYPE) expr  — only if followed by a type token then ')'
+  if (t.value === '(') {
+    const p1 = ctx.peek(1);
+    const p2 = ctx.peek(2);
+    if ((TYPE_KW.has(p1?.value) || p1?.type === 'IDENT') && p2?.value === ')') {
+      ctx.consume(); // (
+      const castType = ctx.consume().value;
+      ctx.consume(); // )
+      const val = parseUnary(ctx);
+      const tmp = ctx.newTemp();
+      ctx.tac.push(`  ${tmp} = (${castType}) ${val}`);
+      return tmp;
+    }
+  }
+
+  if (t.value === '-' || t.value === '!' || t.value === '~') {
     const op = ctx.consume().value;
-    const val = parsePostfix(ctx);
+    const val = parseUnary(ctx);
     const tmp = ctx.newTemp();
     ctx.tac.push(`  ${tmp} = ${op}${val}`);
     return tmp;
   }
-  if (ctx.peekVal('++') || ctx.peekVal('--')) {
+  // Prefix increment/decrement: ++x / --x
+  if (t.value === '++' || t.value === '--') {
     const op = ctx.consume().value;
     const val = parsePostfix(ctx);
     ctx.tac.push(`  ${val} = ${val} ${op[0]} 1`);
@@ -381,16 +729,23 @@ function parseUnary(ctx) {
 function parsePostfix(ctx) {
   let left = parsePrimary(ctx);
   while (true) {
-    if (ctx.peekVal('++')) { ctx.consume(); ctx.tac.push(`  ${left} = ${left} + 1`); break; }
-    if (ctx.peekVal('--')) { ctx.consume(); ctx.tac.push(`  ${left} = ${left} - 1`); break; }
-    if (ctx.peekVal('[')) {
+    const t = ctx.peek();
+    if (!t) break;
+
+    if (t.value === '++' || t.value === '--') {
+      ctx.consume();
+      const tmp = ctx.newTemp();
+      ctx.tac.push(`  ${tmp} = ${left}`);
+      ctx.tac.push(`  ${left} = ${left} ${t.value[0]} 1`);
+      left = tmp; // Postfix returns the value *before* increment
+    } else if (t.value === '[') {
       ctx.consume();
       const idx = parseExpr(ctx);
       ctx.expect(']');
       const tmp = ctx.newTemp();
       ctx.tac.push(`  ${tmp} = ${left}[${idx}]`);
       left = tmp;
-    } else if (ctx.peekVal('(')) {
+    } else if (t.value === '(') {
       // function call
       ctx.consume();
       const args = [];
@@ -406,7 +761,7 @@ function parsePostfix(ctx) {
       const tmp = ctx.newTemp();
       ctx.tac.push(`  ${tmp} = CALL ${left}`);
       left = tmp;
-    } else if (ctx.peekVal('.') || ctx.peekVal('->') || ctx.peekVal('::')) {
+    } else if (t.value === '.' || t.value === '->' || t.value === '::') {
       const sep = ctx.consume().value;
       const member = ctx.peek()?.type === 'IDENT' ? ctx.consume().value : '?';
       left = `${left}${sep}${member}`;
@@ -424,6 +779,32 @@ function parsePrimary(ctx) {
     const v = parseExpr(ctx);
     ctx.expect(')');
     return v;
+  }
+  if (t.value === 'new') {
+    ctx.consume(); // 'new'
+    let type = ctx.consume().value; // type name
+    if (ctx.peekVal('[')) { // new array
+      ctx.consume(); // '['
+      const size = parseExpr(ctx);
+      ctx.expect(']'); // ']'
+      return `new ${type}[${size}]`;
+    } else if (ctx.peekVal('(')) { // new object (constructor call)
+      ctx.consume(); // '('
+      const args = [];
+      let d = 0;
+      while (ctx.pos < ctx.tok.length && !(ctx.peekVal(')') && d === 0)) {
+        if (ctx.peekVal('(')) d++;
+        if (ctx.peekVal(')')) d--;
+        if (ctx.peekVal(',') && d === 0) { ctx.consume(); continue; }
+        args.push(parseExpr(ctx));
+      }
+      ctx.expect(')');
+      const tmp = ctx.newTemp();
+      if (args.length) ctx.tac.push(`  PARAM ${args.join(', ')}`);
+      ctx.tac.push(`  ${tmp} = NEW ${type}`);
+      return tmp;
+    }
+    return `new ${type}`; // Should not happen often without () or []
   }
   if (t.type === 'IDENT' || t.type === 'KEYWORD') { ctx.consume(); return t.value; }
   ctx.consume(); return t.value;
@@ -463,10 +844,63 @@ function jimpleNorm(rawLine) {
   return { norm: noComment, rebuild: (n) => n, isJimple: false };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// parseLoopRegions(tac)
+// Handles BOTH loop patterns:
+//   C TAC:    condLabel: / [temp=cond] / IF NOT cond GOTO Lafter / body / GOTO condLabel
+//   Java TAC: Lcond: / if var >= N goto Lafter / body / goto Lcond
+// ─────────────────────────────────────────────────────────────────────────────
+function parseLoopRegions(tac) {
+  const regions = [];
+  for (let i = 0; i < tac.length; i++) {
+    if (!/^L\d+:/.test(tac[i])) continue;
+    const condLabel = tac[i].replace(':', '').trim();
+
+    let exitBranchIdx = -1, afterLabel = '', cond = '';
+    for (let k = i + 1; k <= i + 5 && k < tac.length; k++) {
+      // FIX: was /^s+IF NOTs+(.+?)s+GOTOs+(Ld+)/ — missing all backslashes
+      let m = tac[k].match(/^\s+IF NOT\s+(.+?)\s+GOTO\s+(L\d+)/);
+      if (m) { exitBranchIdx = k; cond = m[1]; afterLabel = m[2]; break; }
+      // FIX: was /^s+ifs+(.+?)s+gotos+(Ld+)/i
+      m = tac[k].match(/^\s+if\s+(.+?)\s+goto\s+(L\d+)/i);
+      if (m) { exitBranchIdx = k; cond = m[1]; afterLabel = m[2]; break; }
+    }
+    if (exitBranchIdx < 0) continue;
+
+    let backEdgeIdx = -1;
+    for (let j = exitBranchIdx + 1; j < tac.length; j++) {
+      // FIX: was new RegExp('^\s+[Gg][Oo][Tt][Oo]\s+' + condLabel + '\b')
+      //      — backslashes eaten by RegExp string constructor
+      if (new RegExp('^\\s+[Gg][Oo][Tt][Oo]\\s+' + condLabel + '\\b').test(tac[j])) {
+        backEdgeIdx = j; break;
+      }
+    }
+    if (backEdgeIdx < 0) continue;
+
+    let bodyStart = exitBranchIdx + 1;
+    // FIX: was /^Ld+:/ — missing backslash
+    while (bodyStart < backEdgeIdx && /^L\d+:/.test(tac[bodyStart])) bodyStart++;
+
+    const afterIdx = tac.findIndex((l, idx) => idx > backEdgeIdx && l.trim() === afterLabel + ':');
+
+    const body = [];
+    for (let j = bodyStart; j < backEdgeIdx; j++) {
+      if (!/^L\d+:/.test(tac[j])) body.push({ idx: j, line: tac[j] });
+    }
+
+    regions.push({
+      condIdx: i, ifNotIdx: exitBranchIdx, condLabel, afterLabel, cond,
+      bodyStart, backEdgeIdx, afterIdx, body
+    });
+  }
+  return regions;
+}
+
 // ═══════════════════════════════════════════════════════════
 //  16 TAC OPTIMIZERS
 // ═══════════════════════════════════════════════════════════
 const OPTIMIZERS = {
+
   'constant-folding': (tac) => {
     const changed = []; const result = [];
     for (let i = 0; i < tac.length; i++) {
@@ -482,7 +916,7 @@ const OPTIMIZERS = {
           const folded = Number.isInteger(val) ? val : val.toFixed(4);
           // Rebuild with original Jimple type/semicolon if needed
           const { rebuild } = jimpleNorm(line);
-          result.push(rebuild(`${lhs.trim()} = ${folded}`) + `  ; folded: ${a.trim()} ${op} ${b.trim()}`);
+          result.push(rebuild(`${lhs} = ${folded}`) + `  ; folded: ${a.trim()} ${op} ${b.trim()}`);
           changed.push(i);
         } catch { result.push(line); }
       } else result.push(line);
@@ -632,211 +1066,539 @@ const OPTIMIZERS = {
     return { optimized: result, changed, description: 'Remove statements that can never be reached (code after an unconditional RETURN/GOTO).' };
   },
   'dead-code': (tac) => {
-    // Find defined temps never used — works for both C-style (t1 = ...) and Jimple (int t1 = ...)
-    const defs = {}; const uses = new Set();
+    const defs = {};
+    const uses = new Set();
+
     tac.forEach((line, i) => {
       const { norm } = jimpleNorm(line);
-      // LHS temp definition
-      const def = norm.match(/^\s+(t\d+)\s*=/);
-      if (def) defs[def[1]] = i;
-      // All temp variable references on RHS
-      const rhs = norm.replace(/^\s+\w+\s*=\s*/, '');
-      (rhs.match(/\bt\d+\b/g) || []).forEach(t => uses.add(t));
+
+      // ── Track definitions: ANY variable on LHS of a plain assignment ──────
+      // Skip control-flow / call lines that aren't real assignments
+      if (!/^\s*(ENTER|EXIT|RETURN|GOTO|IF|PARAM|CALL|THROW|SWITCH|CASE|DEFAULT)/.test(norm.trim())) {
+        const def = norm.match(/^\s+(\w+)\s*=(?!=)/);   // = but not ==
+        if (def) defs[def[1]] = i;
+      }
+
+      // ── Track uses: every identifier on the RHS ───────────────────────────
+      // Strip the "dest =" prefix so the LHS name doesn't count as a use
+      const rhs = norm.replace(/^\s+\w[\w.\[\]]*\s*=(?!=)\s*/, '');
+      (rhs.match(/\b[a-zA-Z_]\w*\b/g) || []).forEach(v => uses.add(v));
+
+      // Also capture variables inside array-write LHS:  a[i] = ...  → 'a' and 'i' are used
+      const arrayLhs = norm.match(/^\s+(\w+)\[(\w+)\]\s*=/);
+      if (arrayLhs) { uses.add(arrayLhs[1]); uses.add(arrayLhs[2]); }
     });
+
     const deadVars = new Set(Object.keys(defs).filter(v => !uses.has(v)));
     const deadIdxSet = new Set([...deadVars].map(v => defs[v]));
     const changed = [...deadIdxSet];
-    const result = tac.map((line, i) => deadIdxSet.has(i) ? `; [DEAD] ${line.trim()}` : line);
-    return { optimized: result, changed, description: 'Remove assignments to temporaries whose values are never subsequently used.' };
+    const result = tac.map((line, i) =>
+      deadIdxSet.has(i) ? `; [DEAD] ${line.trim()}` : line
+    );
+
+    return {
+      optimized: result,
+      changed,
+      description: 'Remove assignments to variables whose values are never subsequently used.'
+    };
   },
   'function-inlining': (tac) => {
-    // Find single-instruction functions and inline call sites
-    const funcs = {}; let cur = null;
-    tac.forEach(line => {
-      if (/^ENTER\s+(\w+)/.test(line)) { cur = line.match(/^ENTER\s+(\w+)/)[1]; funcs[cur] = []; }
-      else if (/^EXIT/.test(line)) { cur = null; }
-      else if (cur) funcs[cur].push(line.trim());
-    });
-    const changed = []; const result = [];
+    // ── Step 1: Build a map of function bodies ──────────────────────────────
+    // For each function, store: { params: string[], body: string[] }
+    // "body" excludes the ENTER/EXIT/PARAM header lines.
+    const funcs = {};
+    let cur = null;
+    for (const line of tac) {
+      const enterM = line.match(/^ENTER\s+(\w+)/);
+      if (enterM) { cur = enterM[1]; funcs[cur] = { params: [], body: [] }; continue; }
+      if (/^EXIT/.test(line)) { cur = null; continue; }
+      if (!cur) continue;
+      // The first PARAM line in the function declarates formal param names
+      const paramDecl = line.match(/^\s+PARAM\s+(.+)$/);
+      if (paramDecl && funcs[cur].body.length === 0) {
+        // This is the formal parameter list (e.g. "PARAM a, b")
+        funcs[cur].params = paramDecl[1].split(',').map(s => s.trim());
+      } else {
+        funcs[cur].body.push(line);
+      }
+    }
+
+    // ── Step 2: Rebuild TAC, replacing eligible CALL sites ──────────────────
+    const changed = [];
+    const result = [];
+    let inlineSeq = 0; // sequence counter to avoid temp-name collisions
+
     for (let i = 0; i < tac.length; i++) {
       const line = tac[i];
-      const callM = line.match(/^\s+(\w+)\s*=\s*CALL\s+(\w+)/);
-      if (callM && funcs[callM[2]] && funcs[callM[2]].length <= 4) {
-        result.push(`  ; inlined call to ${callM[2]}:`);
-        funcs[callM[2]].forEach(l => result.push(`  ${l}  ; inlined`));
-        changed.push(i);
-      } else result.push(line);
+
+      // Match call pattern:  "  dest = CALL funcName"
+      const callM = line.match(/^\s+(\w+)\s*=\s*CALL\s+(\w+)\s*$/);
+      if (!callM) { result.push(line); continue; }
+
+      const dest = callM[1];
+      const fname = callM[2];
+      const funcDef = funcs[fname];
+
+      // Only inline if: function is known, body is 5 lines or fewer, has params or not
+      if (!funcDef || funcDef.body.length > 5) { result.push(line); continue; }
+
+      // Find the PARAM line immediately before this CALL (the actual arguments)
+      let actuals = [];
+      if (i > 0) {
+        const prevParamM = tac[i - 1]?.match(/^\s+PARAM\s+(.+)$/);
+        if (prevParamM) {
+          actuals = prevParamM[1].split(',').map(s => s.trim());
+          // Remove the PARAM line we already pushed
+          result.pop();
+        }
+      }
+
+      // Build substitution map: formal param name → actual argument
+      const subst = {};
+      funcDef.params.forEach((p, idx) => {
+        subst[p] = actuals[idx] !== undefined ? actuals[idx] : p;
+      });
+
+      // Assign unique suffix to avoid temp variable collisions across inline sites
+      inlineSeq++;
+      const suffix = `_i${inlineSeq}`;
+
+      // ── Step 3: Emit the inlined body ─────────────────────────────────────
+      result.push(`  ; === inlined: ${fname}(${actuals.join(', ')}) ===`);
+
+      // First, emit argument bindings  (only if there are named params to bind)
+      funcDef.params.forEach((p, idx) => {
+        const actual = actuals[idx] !== undefined ? actuals[idx] : '?';
+        if (actual !== p) {                // skip trivial self-assignments
+          result.push(`  ${p}${suffix} = ${actual}  ; arg bind`);
+        }
+      });
+
+      for (const bodyLine of funcDef.body) {
+        // Apply substitutions: replace formal names and rename temps
+        let out = bodyLine;
+
+        // 1. Replace formal param names with their inlined-scoped copies
+        for (const [formal, _] of Object.entries(subst)) {
+          out = out.replace(new RegExp(`\\b${formal}\\b`, 'g'), `${formal}${suffix}`);
+        }
+
+        // 2. Rename all internal temps tN → tN_iM to avoid collisions
+        out = out.replace(/\bt(\d+)\b/g, `t$1${suffix}`);
+
+        // 3. Replace the inlined-scope formal copies with the actual values
+        for (const [formal, actual] of Object.entries(subst)) {
+          out = out.replace(new RegExp(`\\b${formal}${suffix}\\b`, 'g'), actual);
+        }
+
+        // 4. Convert RETURN <val> → dest = <val>  (do NOT emit a RETURN)
+        const retM = out.match(/^\s+RETURN\s+(.+)$/);
+        if (retM) {
+          result.push(`  ${dest} = ${retM[1].trim()}  ; inlined return`);
+          continue;
+        }
+        // Bare RETURN (void function) — just skip it inside inlined body
+        if (/^\s+RETURN\s*$/.test(out)) continue;
+
+        result.push(out + `  ; inlined`);
+      }
+
+      result.push(`  ; === end inline: ${fname} ===`);
+      changed.push(i);
     }
-    return { optimized: result, changed, description: 'Replace a function call with the function body directly, eliminating call overhead.' };
+
+    return {
+      optimized: result,
+      changed,
+      description: 'Replace a function call with the function body directly, substituting actual arguments for formal parameters and eliminating call overhead.'
+    };
   },
+
   'function-cloning': (tac) => {
-    // Simulate: find a CALL with known constant args and create specialized version
+    // Find the first CALL site that is preceded by a PARAM with at least one constant arg.
+    // Produce a "specialised" clone comment and redirect the call to it.
     const changed = []; const result = [];
     let cloneEmitted = false;
+    // Build function body map (same logic as inlining)
+    const funcs = {}; let cur = null;
+    for (const line of tac) {
+      const em = line.match(/^ENTER\s+(\w+)/);
+      if (em) { cur = em[1]; funcs[cur] = { params: [], body: [] }; continue; }
+      if (/^EXIT/.test(line)) { cur = null; continue; }
+      if (!cur) continue;
+      const pd = line.match(/^\s+PARAM\s+(.+)$/);
+      if (pd && funcs[cur].body.length === 0) funcs[cur].params = pd[1].split(',').map(s => s.trim());
+      else funcs[cur].body.push(line);
+    }
     for (let i = 0; i < tac.length; i++) {
       const line = tac[i];
-      const paramM = i > 0 && tac[i - 1]?.match(/^\s+PARAM\s+(\d+)/);
-      const callM = line.match(/^\s+(\w+)\s*=\s*CALL\s+(\w+)/);
-      if (callM && paramM && !cloneEmitted) {
-        const cloneName = `${callM[2]}_c${paramM[1]}`;
-        result.push(`  ; clone created: ${cloneName} specialized for arg=${paramM[1]}`);
-        result.push(`  ${callM[1]} = CALL ${cloneName}  ; calls specialized clone`);
-        changed.push(i); cloneEmitted = true;
-      } else result.push(line);
+      const callM = line.match(/^\s+(\w+)\s*=\s*CALL\s+(\w+)\s*$/);
+      if (callM && !cloneEmitted) {
+        // look for preceding PARAM line
+        const prevParam = tac[i - 1]?.match(/^\s+PARAM\s+(.+)$/);
+        if (prevParam && funcs[callM[2]]) {
+          const actuals = prevParam[1].split(',').map(s => s.trim());
+          // Check if at least one arg is a constant
+          const constArgs = actuals.filter(a => /^-?\d/.test(a));
+          if (constArgs.length > 0) {
+            const cloneName = `${callM[2]}_clone_${constArgs[0].replace(/[^\w]/g, '')}`;
+            const fdef = funcs[callM[2]];
+            // Emit the specialised clone function
+            result.push(`; === specialised clone: ${cloneName} ===`);
+            result.push(`ENTER ${cloneName}`);
+            const freeParams = fdef.params.filter((_, idx) => !/^-?\d/.test(actuals[idx]));
+            if (freeParams.length) result.push(`  PARAM ${freeParams.join(', ')}`);
+            // Substitute constant args into body
+            for (const bodyLine of fdef.body) {
+              let out = bodyLine;
+              fdef.params.forEach((p, idx) => {
+                if (/^-?\d/.test(actuals[idx])) {
+                  out = out.replace(new RegExp(`\\b${p}\\b`, 'g'), actuals[idx]);
+                }
+              });
+              result.push(out + '  ; specialized');
+            }
+            result.push(`EXIT ${cloneName}`);
+            result.push(`; === end clone ===`);
+            // Replace the original PARAM+CALL with a call to the clone
+            result.pop(); // remove the PARAM line already pushed
+            result.pop(); // (nothing to remove for ENTER block above)
+            // Actually just replace the CALL line properly
+            result.push(tac[i - 1]); // the PARAM line
+            result.push(`  ${callM[1]} = CALL ${cloneName}  ; function-cloning`);
+            changed.push(i); cloneEmitted = true;
+            continue;
+          }
+        }
+      }
+      result.push(line);
     }
-    return { optimized: result, changed, description: 'Create specialized copies of functions for specific argument values, enabling further optimization.' };
+    return { optimized: result, changed, description: 'Create specialised copies of functions for specific constant argument values, enabling further optimisation.' };
   },
   'licm': (tac) => {
-    // Move loop-invariant computations before the loop's condition label
     const changed = []; const result = [];
-    // Collect vars modified in loops
-    let inLoop = false; const loopDefs = new Set(); const invariants = [];
-    let loopStart = -1;
-    for (let i = 0; i < tac.length; i++) {
-      if (/^L\d+:/.test(tac[i])) { if (tac[i + 1]?.includes('IF NOT')) { inLoop = true; loopStart = i; } }
-      if (/GOTO L\d+/.test(tac[i]) && inLoop) inLoop = false;
-      if (inLoop) {
-        const def = tac[i].match(/^\s+(\w+)\s*=\s*(.+)$/);
-        if (def && !/CALL|PARAM|IF|GOTO/.test(def[2])) {
-          const usedVars = def[2].match(/\b[a-zA-Z]\w*\b/g) || [];
-          if (usedVars.every(v => !loopDefs.has(v))) {
-            invariants.push({ idx: i, line: def[0] });
-          }
-          loopDefs.add(def[1]);
+    const loops = parseLoopRegions(tac);
+    if (loops.length === 0) return {
+      optimized: [...tac], changed,
+      description: 'Move loop-invariant computations outside the loop body so they execute only once.'
+    };
+
+    // For each loop, determine which vars are written inside it
+    const hoisted = new Map(); // tac-idx → hoisted line
+    for (const loop of loops) {
+      const loopWritten = new Set();
+      for (const { line } of loop.body) {
+        const d = line.match(/^\s+(\w+)\s*=/);
+        if (d) loopWritten.add(d[1]);
+      }
+      // Also add the condition temp as "written by the loop header"
+      // so we don't hoist the condition evaluation itself
+      for (let k = loop.condIdx; k <= loop.ifNotIdx; k++) {
+        const d = tac[k].match(/^\s+(\w+)\s*=/);
+        if (d) loopWritten.add(d[1]);
+      }
+      for (const { idx, line } of loop.body) {
+        const def = line.match(/^\s+(\w+)\s*=\s*(.+)$/);
+        if (!def) continue;
+        if (/CALL|PARAM|IF|GOTO/.test(def[2])) continue;
+        const usedVars = (def[2].match(/\b[a-zA-Z_]\w*\b/g) || []).filter(v => isNaN(v));
+        if (usedVars.every(v => !loopWritten.has(v))) {
+          hoisted.set(idx, { line: line.trimEnd() + '  ; [LICM] hoisted', condIdx: loop.condIdx });
+          changed.push(idx);
         }
       }
     }
-    const invIdxs = new Set(invariants.map(x => x.idx));
-    // Rebuild TAC: inject invariants before loop
-    let injected = false;
+
+    const injectedAt = new Set();
     for (let i = 0; i < tac.length; i++) {
-      if (i === loopStart && !injected && invariants.length) {
-        invariants.forEach(x => { result.push(x.line + '  ; [LICM] hoisted'); changed.push(x.idx); });
-        injected = true;
+      const loopsHere = loops.filter(l => l.condIdx === i);
+      for (const loop of loopsHere) {
+        if (!injectedAt.has(i)) {
+          for (const [idx, { line, condIdx }] of hoisted) {
+            if (condIdx === i) result.push(line);
+          }
+          injectedAt.add(i);
+        }
       }
-      if (invIdxs.has(i)) result.push(`; [LICM removed from loop] ${tac[i].trim()}`);
+      if (hoisted.has(i)) result.push(`; [LICM: moved out] ${tac[i].trim()}`);
       else result.push(tac[i]);
     }
     return { optimized: result, changed, description: 'Move loop-invariant computations outside the loop body so they execute only once.' };
   },
+
   'induction-var': (tac) => {
     const changed = []; const result = [];
-    // Find i = i + 1 style induction variable increments inside loops
+    const loops = parseLoopRegions(tac);
+    // Build set of lines that are inside some loop body
+    const insideLoop = new Set();
+    for (const loop of loops) for (const { idx } of loop.body) insideLoop.add(idx);
+
+    // First pass: collect all induction variables (self-increment inside a loop)
+    const inductionVars = {};
+    for (const loop of loops) {
+      for (const { line } of loop.body) {
+        const m = line.match(/^\s+(\w+)\s*=\s*(\w+)\s*([+-])\s*(\d+)\s*$/);
+        if (m && m[1] === m[2]) inductionVars[m[1]] = parseInt(m[4]) * (m[3] === '-' ? -1 : 1);
+      }
+    }
+
+    const skip = new Set();
     for (let i = 0; i < tac.length; i++) {
+      if (skip.has(i)) { continue; }
       const line = tac[i];
-      const m = line.match(/^\s+(\w+)\s*=\s*\1\s*\+\s*(\d+)/);
-      const m2 = line.match(/^\s+(\w+)\s*=\s*(\w+)\s*\+\s*(\d+)/);
-      if (m) {
-        // Detect derived indexing t = i * stride → replace with additive update
-        result.push(line + `  ; induction var: ${m[1]} incremented by ${m[2]}`);
+      const incM = line.match(/^\s+(\w+)\s*=\s*(\w+)\s*([+-])\s*(\d+)\s*$/);
+      if (incM && incM[1] === incM[2] && inductionVars[incM[1]] !== undefined && insideLoop.has(i)) {
+        const iv = incM[1], step = inductionVars[iv];
+        result.push(line + `  ; induction var ${iv}, step=${step}`);
+        // Look ahead for  t = iv * stride  on the next body line
         if (i + 1 < tac.length) {
-          const next = tac[i + 1];
-          const dep = next?.match(new RegExp(`(\\w+)\\s*=\\s*${m[1]}\\s*\\*\\s*(\\d+)`));
-          if (dep) {
-            result.push(`  ; elim: replace ${dep[1]}=${m[1]}*${dep[2]} → additive update ${dep[1]} += ${dep[2]}  ; IVE`);
-            changed.push(i + 1); i++;
+          const depM = tac[i + 1].match(new RegExp(`^\\s+(\\w+)\\s*=\\s*${iv}\\s*\\*\\s*(\\d+)\\s*$`));
+          if (depM && insideLoop.has(i + 1)) {
+            const [, dv, stride] = depM;
+            result.push(`  ${dv} = ${dv} + ${parseInt(stride) * Math.abs(step)}  ; IVE: ${dv}=${iv}*${stride} → additive`);
+            changed.push(i + 1); skip.add(i + 1);
           }
         }
-      } else result.push(line);
+        continue;
+      }
+      result.push(line);
     }
     return { optimized: result, changed, description: 'Eliminate derived induction variables (e.g., t = i*stride → replace with additive updates).' };
   },
+
   'strength-reduction-loops': (tac) => {
-    const changed = []; const result = [];
-    for (let i = 0; i < tac.length; i++) {
-      const line = tac[i];
-      // Detect t = i * constant inside a loop (between L and GOTO)
-      const m = line.match(/^\s+(\w+)\s*=\s*(\w+)\s*\*\s*(\d+)/);
-      if (m) {
-        const [, tmp, loopVar, stride] = m;
-        result.push(`  ${tmp} = ${tmp} + ${stride}  ; [SR in loop] ${loopVar}*${stride} → additive ${tmp}+=stride`);
-        changed.push(i);
-      } else result.push(line);
+    const changed = [];
+    const result = [...tac];
+    const loops = parseLoopRegions(tac);
+    let offset = 0; // track index shifts from splices
+
+    for (const loop of loops) {
+      const bodyIdxs = loop.body.map(b => b.idx + offset);
+      for (let bi = 0; bi < loop.body.length; bi++) {
+        const actualIdx = bodyIdxs[bi];
+        const m = result[actualIdx].match(/^(\s+)(\w+)\s*=\s*(\w+)\s*\*\s*(\d+)\s*$/);
+        if (!m) continue;
+        const [, indent, tmp, loopVar, cStr] = m;
+        const C = parseInt(cStr);
+        // Only do SR if loopVar is an induction variable inside this loop
+        const isIV = loop.body.some(b => {
+          const iv = b.line.match(/^\s+(\w+)\s*=\s*(\w+)\s*[+-]\s*\d+\s*$/);
+          return iv && iv[1] === loopVar && iv[2] === loopVar;
+        });
+        if (!isIV) continue;
+        // Insert  `tmp = 0`  before the loop's condLabel
+        const insertAt = loop.condIdx + offset;
+        result.splice(insertAt, 0, `${indent}${tmp} = 0  ; [SR init] before loop`);
+        offset++;
+        // Replace  `tmp = loopVar * C`  with  `tmp = tmp + C`  (index shifted by offset)
+        const newBodyIdx = actualIdx + 1; // +1 because splice shifted everything
+        result[newBodyIdx] = `${indent}${tmp} = ${tmp} + ${C}  ; [SR] ${loopVar}*${C} → ${tmp}+=${C}`;
+        changed.push(newBodyIdx);
+      }
     }
     return { optimized: result, changed, description: 'Replace multiplications inside loops (i * stride) with cheaper additions (stride-based accumulation).' };
   },
+
   'loop-unrolling': (tac) => {
-    // Detect a simple loop body and replicate it
     const changed = []; const result = [];
-    let inLoop = false; const body = []; let loopLabel = '';
-    let beforeLoop = []; let afterFirst = false;
+    const loops = parseLoopRegions(tac);
+    if (loops.length === 0) {
+      return {
+        optimized: [...tac, '  ; (no loop found to unroll)'], changed,
+        description: 'Replicate the loop body to reduce branch overhead.'
+      };
+    }
+    const loop = loops[0]; // unroll the first loop
+    const bodyLines = loop.body.map(b => b.line);
     for (let i = 0; i < tac.length; i++) {
-      const line = tac[i];
-      if (/^L\d+:/.test(line) && tac[i + 1]?.includes('IF NOT')) {
-        if (!afterFirst) { beforeLoop = [...result]; }
-        inLoop = true; loopLabel = line; result.push(line); continue;
+      result.push(tac[i]);
+      if (i === loop.backEdgeIdx && bodyLines.length > 0 && bodyLines.length <= 8) {
+        result.push(`  ; === UNROLLED ITERATION 2 (factor-2 unroll) ===`);
+        for (const b of bodyLines) { result.push(b + `  ; unrolled`); changed.push(result.length - 1); }
       }
-      if (inLoop && /GOTO L\d+/.test(line)) {
-        inLoop = false; afterFirst = true;
-        result.push(line);
-        // Unroll by copying body once more if body is small
-        if (body.length > 0 && body.length <= 6) {
-          result.push(`  ; === UNROLLED ITERATION 2 ===`);
-          body.forEach((b, bi) => { result.push(b + `  ; unrolled`); changed.push(result.length - 1); });
-        }
-        body.length = 0; continue;
-      }
-      if (inLoop && !/^L\d+:/.test(line) && !/IF NOT/.test(line)) body.push(line);
-      result.push(line);
     }
     return { optimized: result, changed, description: 'Replicate the loop body to reduce branch overhead. For small loops, may eliminate the loop entirely.' };
   },
+
   'loop-peeling': (tac) => {
-    const changed = []; const result = [];
-    let loopStart = -1; const body = [];
-    for (let i = 0; i < tac.length; i++) {
-      if (/^L\d+:/.test(tac[i]) && tac[i + 1]?.includes('IF NOT')) loopStart = i;
+    const changed = [];
+    const loops = parseLoopRegions(tac);
+
+    if (loops.length === 0) {
+      return {
+        optimized: [...tac, '  ; (no loop found to peel)'],
+        changed,
+        description: 'Execute the first loop iteration before the loop, allowing more optimizations inside the main loop.'
+      };
     }
-    let peeled = false;
+
+    const loop = loops[0];
+
+    // ── Collect every line between IF NOT and back-edge (includes inner labels) ──
+    const fullBody = [];
+    for (let i = loop.ifNotIdx + 1; i < loop.backEdgeIdx; i++) {
+      fullBody.push(tac[i]);
+    }
+
+    // ── Build rename map for every inner label  L4 → L4_p, L5 → L5_p ──────────
+    // These are labels that appear as  "L4:"  INSIDE the body
+    const rename = {};
+    for (const line of fullBody) {
+      const m = line.trim().match(/^(L\d+):$/);
+      if (m) rename[m[1]] = m[1] + '_p';
+    }
+
+    // Also rename any label referenced in GOTO / IF NOT ... GOTO inside the body
+    for (const line of fullBody) {
+      const gotoM = line.match(/GOTO\s+(L\d+)/g);
+      if (gotoM) {
+        for (const g of gotoM) {
+          const lbl = g.replace('GOTO', '').trim();
+          // Only rename labels that belong to THIS loop's body, not the exit label
+          if (lbl !== loop.afterLabel && !rename[lbl]) rename[lbl] = lbl + '_p';
+        }
+      }
+    }
+
+    function renameLine(line) {
+      let out = line;
+      for (const [orig, rep] of Object.entries(rename)) {
+        out = out.replace(new RegExp(`\\b${orig}\\b`, 'g'), rep);
+      }
+      return out;
+    }
+
+    // ── Build the result ─────────────────────────────────────────────────────────
+    const result = [];
+
     for (let i = 0; i < tac.length; i++) {
-      const line = tac[i];
-      if (i === loopStart && !peeled) {
+      // Inject peeled copy just BEFORE the loop's condLabel line
+      if (i === loop.condIdx) {
         result.push(`  ; === PEELED FIRST ITERATION ===`);
-        // Emit body without the loop condition
-        for (let j = i + 2; j < tac.length; j++) {
-          if (/GOTO L\d+/.test(tac[j])) break;
-          if (!/^L\d+:/.test(tac[j]) && !/IF NOT/.test(tac[j])) {
-            result.push(tac[j] + `  ; peeled`); changed.push(j);
+
+        for (const line of fullBody) {
+          const renamed = renameLine(line);
+          const isLabel = /^L\d+/.test(renamed.trim());
+          if (isLabel) {
+            result.push(renamed);              // label lines: no "; peeled" suffix
+          } else {
+            result.push(renamed + `  ; peeled`);
+            changed.push(result.length - 1);
           }
         }
+
+        result.push(`  ; === END PEELED ITERATION ===`);
         result.push(`  ; === MAIN LOOP (remaining iterations) ===`);
-        peeled = true;
       }
-      result.push(line);
+
+      // Always emit the original line (main loop stays intact)
+      result.push(tac[i]);
     }
-    return { optimized: result, changed, description: 'Execute the first loop iteration before the loop, allowing more optimizations inside the main loop.' };
+
+    return {
+      optimized: result,
+      changed,
+      description: 'Execute the first loop iteration before the loop, allowing more optimizations inside the main loop.'
+    };
   },
+
   'loop-fusion': (tac) => {
-    // Detect two consecutive loops with the same bounds and fuse their bodies
-    const changed = []; const result = [];
-    const loops = [];
-    let i = 0;
-    while (i < tac.length) {
-      if (/^L\d+:/.test(tac[i]) && tac[i + 1]?.includes('IF NOT')) {
-        const start = i; const body = [];
-        i += 2;
-        while (i < tac.length && !/GOTO L\d+/.test(tac[i])) { body.push(tac[i]); i++; }
-        const gotoLine = tac[i] || ''; i++;
-        const after = tac[i]; i++;
-        loops.push({ start, body, gotoLine, after });
-      } else i++;
+    const changed = [];
+    const loops = parseLoopRegions(tac);   // now returns correct results
+
+    if (loops.length < 2) {
+      return {
+        optimized: [...tac, '  ; (need 2+ loops to fuse)'],
+        changed,
+        description: 'Combine two adjacent loops with identical iteration spaces into a single loop, reducing loop overhead.'
+      };
     }
-    if (loops.length >= 2) {
-      result.push(`  ; === FUSED LOOP (merged ${loops.length} loops) ===`);
-      result.push(loops[0].gotoLine.match(/(L\d+)/)[1] + ':');
-      result.push(loops[0].body[0]?.replace(/IF NOT.*/, `IF NOT ... GOTO AFTER_FUSED`) || tac[loops[0].start + 1]);
-      loops.forEach((lp, li) => {
-        result.push(`  ; -- body from loop ${li + 1} --`);
-        lp.body.forEach(b => { result.push(b + `  ; fused`); changed.push(result.length - 1); });
-      });
-      result.push(`  GOTO FUSED_COND`);
-      result.push(`AFTER_FUSED:`);
-    } else {
-      result.push(...tac);
-      result.push(`  ; (need 2+ loops to fuse)`);
+
+    function isFusable(l1, l2) {
+      if (l1.afterIdx < 0 || l2.condIdx < 0) return false;
+      for (let i = l1.afterIdx + 1; i < l2.condIdx; i++) {
+        const t = tac[i].trim();
+        if (!t) continue;
+        if (/^[A-Za-z_]\w*\s*=\s*[^=]/.test(t)) continue;  // allow re-inits like i = 0
+        return false;
+      }
+      return true;
     }
-    return { optimized: result, changed, description: 'Combine two adjacent loops with identical iteration spaces into a single loop, reducing loop overhead.' };
-  }
+
+    let fusedPair = null;
+    for (let a = 0; a < loops.length - 1; a++) {
+      if (isFusable(loops[a], loops[a + 1])) { fusedPair = [loops[a], loops[a + 1]]; break; }
+    }
+
+    if (!fusedPair) {
+      return {
+        optimized: [...tac, '  ; (loops are not adjacent/fusable)'],
+        changed,
+        description: 'Combine two adjacent loops with identical iteration spaces into a single loop, reducing loop overhead.'
+      };
+    }
+
+    const [l1, l2] = fusedPair;
+
+    function bodyLines(loop) {
+      const lines = [];
+      for (let i = loop.ifNotIdx + 1; i < loop.backEdgeIdx; i++) {
+        const t = tac[i].trim();
+        if (!t || /^L\d+:/.test(t)) continue;
+        lines.push(tac[i]);
+      }
+      return lines;
+    }
+
+    const body1 = bodyLines(l1);
+    const body2 = bodyLines(l2);
+
+    // Find the shared increment (e.g. i = i + 1)
+    const sharedIV = (() => {
+      for (let i = body1.length - 1; i >= 0; i--)
+        if (/^\s+\w+\s*=\s*\w+\s*[+-]\s*\d+/.test(body1[i])) return body1[i];
+      return null;
+    })();
+
+    // Strip duplicate increment from loop 2
+    const body2NoIncr = sharedIV
+      ? body2.filter(l => l.trim() !== sharedIV.trim())
+      : body2;
+
+    const replaceStart = l1.condIdx;
+    const replaceEnd = l2.afterIdx >= 0 ? l2.afterIdx : l2.backEdgeIdx + 1;
+
+    const result = [];
+    for (let i = 0; i < tac.length; i++) {
+      if (i === replaceStart) {
+        result.push(`  ; === FUSED LOOP (loop 1 + loop 2) ===`);
+        result.push(`${l1.condLabel}:`);
+        for (let k = l1.condIdx + 1; k < l1.ifNotIdx; k++) result.push(tac[k]);  // re-emit temp-cond lines
+        result.push(`  IF NOT ${l1.cond} GOTO ${l2.afterLabel}`);
+        result.push(`  ; -- body from loop 1 --`);
+        for (const b of body1) {
+          if (sharedIV && b.trim() === sharedIV.trim()) continue;  // skip, emitted once below
+          result.push(b + `  ; fused`); changed.push(result.length - 1);
+        }
+        result.push(`  ; -- body from loop 2 --`);
+        for (const b of body2NoIncr) {
+          result.push(b + `  ; fused`); changed.push(result.length - 1);
+        }
+        if (sharedIV) result.push(sharedIV + `  ; shared increment`);
+        result.push(`  GOTO ${l1.condLabel}`);
+        result.push(`${l2.afterLabel}:`);
+        result.push(`  ; === END FUSED LOOP ===`);
+        i = replaceEnd;
+      } else {
+        result.push(tac[i]);
+      }
+    }
+
+    return {
+      optimized: result, changed,
+      description: 'Combine two adjacent loops with identical iteration spaces into a single loop, reducing loop overhead.'
+    };
+  },
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -1116,4 +1878,4 @@ app.post('/api/full-pipeline', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => console.log(`\n🚀 Mini-Compiler running at http://localhost:${PORT}\n`));
+app.listen(PORT, () => console.log(`\n Mars-Compiler running at http://localhost:${PORT}\n`));
